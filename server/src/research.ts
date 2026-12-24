@@ -9037,6 +9037,92 @@ function reviewTriggerFor(
   };
 }
 
+
+// ---- Incremental-paragraph merge （增量段落合併，2026-12-24) ----
+// A merged candidate retires; its unique increment is appended to the
+// target entry as a sourced supplement paragraph (original text
+// untouched, merged_from marker for traceability + idempotency).
+// Three gates, all checked before any write (no half-apply):
+//  (a) increment dedup — sentences already in the target are dropped;
+//  (b) sources — >=2 distinct-host https URLs and a valid source date;
+//  (c) supplement length <= 50% of the target's original text
+//      (text before the first supplement paragraph), else the
+//      candidate should be promoted independently instead.
+export const MERGE_SUPPLEMENT_MARKER = "【補充段落｜";
+export function mergeSupplementBaseContent(content: string): string {
+  const idx = content.indexOf(`\n\n${MERGE_SUPPLEMENT_MARKER}`);
+  return idx >= 0 ? content.slice(0, idx) : content;
+}
+function normalizeForDedup(text: string): string {
+  return text.replace(/[\s，。！？；：、,.!?;:「」『』（）()【】\[\]"'“”‘’—\-·/／]/g, "");
+}
+export function mergeSupplementIncrement(
+  candidateContent: string,
+  targetContent: string,
+): { increment: string; droppedSentences: number; keptSentences: number } {
+  const targetNorm = normalizeForDedup(targetContent);
+  const sentences =
+    candidateContent.match(/[^。！？；;.!?\n]+[。！？；;.!?]?/g) ?? [];
+  const seen = new Set<string>();
+  const kept: string[] = [];
+  let dropped = 0;
+  for (const raw of sentences) {
+    const sentence = raw.trim();
+    if (!sentence) continue;
+    const norm = normalizeForDedup(sentence);
+    if (!norm) continue;
+    if (seen.has(norm) || targetNorm.includes(norm)) {
+      dropped += 1;
+      continue;
+    }
+    seen.add(norm);
+    kept.push(sentence);
+  }
+  return {
+    increment: kept.join(""),
+    droppedSentences: dropped,
+    keptSentences: kept.length,
+  };
+}
+export function mergeSupplementGateReasons(args: {
+  candidateContent: string;
+  targetContent: string;
+  sourceUrls: string[];
+  sourceDate: string | null | undefined;
+}): { reasons: string[]; increment: string; droppedSentences: number } {
+  const { increment, droppedSentences } = mergeSupplementIncrement(
+    args.candidateContent,
+    args.targetContent,
+  );
+  const reasons: string[] = [];
+  const hosts = new Set<string>();
+  for (const u of args.sourceUrls) {
+    try {
+      const url = new URL(u);
+      if (url.protocol === "https:") hosts.add(url.hostname.toLowerCase());
+    } catch {
+      /* invalid URL counts as no source */
+    }
+  }
+  if (hosts.size < 2)
+    reasons.push(
+      `merge_source_dual_host_required:${hosts.size}/2（須雙不同 host https 來源）`,
+    );
+  const date = (args.sourceDate ?? "").trim();
+  const dateOk =
+    /^\d{4}-\d{2}-\d{2}$/.test(date) &&
+    !Number.isNaN(Date.parse(`${date}T00:00:00Z`));
+  if (!dateOk)
+    reasons.push("merge_source_date_missing（須來源日期 YYYY-MM-DD）");
+  const baseLength = [...mergeSupplementBaseContent(args.targetContent)].length;
+  const incrementLength = [...increment].length;
+  if (incrementLength > baseLength * 0.5)
+    reasons.push(
+      `merge_supplement_too_long:${incrementLength}>${Math.floor(baseLength * 0.5)}（補充超過目標原文 50%，請獨立升格）`,
+    );
+  return { reasons, increment, droppedSentences };
+}
+
 function governedIndustries(packs: { industry: string }[]): Set<string> {
   return new Set([
     ...packs.map((p) => p.industry),
@@ -14964,7 +15050,7 @@ export const researchActions = {
 
   applyUnifiedReviewDecisions: defineAction({
     description:
-      "Applies batch unified-review decisions (promote/retire) across local_proposed / local_report / backend_recycled, recording reason + reviewer duration per item in unified_review_decisions (including blocked attempts). False-promotion red lines block promotion server-side: single/non-independent sources, missing mechanism sources (local_report), company-specific markers, duplicate mechanism vs active/proposed, instruction/markdown content, missing applicability conditions, unmarked subclass/layer, unknown section, source-less glossary. Local promote flips proposed to active in the master pack (no recycling enqueue from this path — locked zero-return untouched; decideProposals keeps its own gated enqueue); local retire marks retired (never deleted). Backend promote routes through acceptRecycledCandidates with the bridge payload in backendCandidates (matched by content hash); backend retire is recorded locally and the backend write-back stays with the statistics interface.",
+      "Applies batch unified-review decisions (promote/retire/merged) across local_proposed / local_report / backend_recycled, recording reason + reviewer duration per item in unified_review_decisions (including blocked attempts). False-promotion red lines block promotion server-side: single/non-independent sources, missing mechanism sources (local_report), company-specific markers, duplicate mechanism vs active/proposed, instruction/markdown content, missing applicability conditions, unmarked subclass/layer, unknown section, source-less glossary. Local promote flips proposed to active in the master pack (no recycling enqueue from this path — locked zero-return untouched; decideProposals keeps its own gated enqueue); local retire marks retired (never deleted) for proposed entries and, via the anomaly-review retire path, for active entries too (e.g. glossary definitions retired after anomaly review; superseded/conflict retire still fails as entry_not_proposed:<status>, and promote still requires proposed); retiring an already-retired entry is idempotent — outcome already_retired, counted as retired, reason + duration still recorded. A local promote decision may carry targetIndustry (build-pack: creates/gets that industry pack and assigns the entry to it, only when the entry has no pack yet or already belongs to that pack — an entry belonging to another pack is blocked and reported) and/or sourceDate (YYYY-MM-DD, written to the entry with reviewTrigger/expiresAt recomputed via reviewTriggerFor). The deterministic screen and red lines run against the would-be industry/sourceDate first; pack creation, pack assignment, source-date write and promotion land together only when everything passes, so a blocked decision leaves no half-applied state. Backend promote routes through acceptRecycledCandidates with the bridge payload in backendCandidates (matched by content hash); backend retire is recorded locally and the backend write-back stays with the statistics interface. Merged (增量段落合併， 2026-12-24): decision=merged + mergedInto (active target) retires the candidate and appends its deduped unique increment to the target tail as a supplement paragraph marked with source URLs, source date and merged_from:<candidateId> (original text untouched; attachEvidence also merges source URLs into the target; target reviewTrigger/expiresAt reset by section cadence from today). Three gates run before any write — increment sentence dedup vs target, >=2 distinct-host https sources + valid source date (candidate sources + addedSources; sourceDate backfill counts), supplement length <=50% of target original text — any failure blocks the whole item (outcome blocked_merge, reasons returned, candidate/target unchanged) so the statistics decision can return to pending. Re-applying an already-merged candidate is idempotent (already_merged, no duplicate paragraph).",
     request: z.object({
       decisions: z
         .array(
@@ -14975,10 +15061,49 @@ export const researchActions = {
               "backend_recycled",
             ]),
             entryId: z.string().trim().min(1).max(160),
-            decision: z.enum(["promote", "retire"]),
+            decision: z.enum(["promote", "retire", "merged"]),
             reason: z.string().trim().max(1000).default(""),
             durationMs: z.number().int().min(0).max(3600000).default(0),
             reviewer: z.string().trim().max(80).default(""),
+            // 建包決策套用 (2026-12-24): local promote only. targetIndustry
+            // creates/gets the industry pack and assigns a pack-less (or
+            // already-in-that-pack) entry to it; sourceDate backfills the
+            // verified source date. Both land only with a passing screen.
+            targetIndustry: z.string().trim().min(1).max(80).optional(),
+            // 增量段落合併 (2026-12-24): merged only. mergedInto is the
+            // active target entry; attachEvidence (default true) also
+            // merges candidate source URLs into the target source list;
+            // addedSources backfill verified sources (url+date) from
+            // the statistics-interface anomaly card.
+            mergedInto: z.string().trim().min(1).max(160).optional(),
+            attachEvidence: z.boolean().default(true),
+            addedSources: z
+              .array(
+                z.object({
+                  url: z.string().trim().min(1).max(2048),
+                  date: z
+                    .string()
+                    .trim()
+                    .regex(/^\d{4}-\d{2}-\d{2}$/)
+                    .optional(),
+                }),
+              )
+              .max(10)
+              .default([]),
+            sourceDate: z
+              .string()
+              .trim()
+              .regex(/^\d{4}-\d{2}-\d{2}$/, "sourceDate 須為 YYYY-MM-DD")
+              .refine((v) => {
+                const [y = 0, m = 0, d = 0] = v.split("-").map(Number);
+                const dt = new Date(Date.UTC(y, m - 1, d));
+                return (
+                  dt.getUTCFullYear() === y &&
+                  dt.getUTCMonth() === m - 1 &&
+                  dt.getUTCDate() === d
+                );
+              }, "sourceDate 不是有效日期")
+              .optional(),
           }),
         )
         .min(1)
@@ -14990,6 +15115,7 @@ export const researchActions = {
       message: z.string(),
       promoted: z.number(),
       retired: z.number(),
+      merged: z.number(),
       blocked: z.number(),
       failed: z.number(),
       totalDurationMs: z.number(),
@@ -15000,6 +15126,7 @@ export const researchActions = {
           decision: z.string(),
           outcome: z.string(),
           reasons: z.array(z.string()),
+          mergedInto: z.string().optional(),
         }),
       ),
     }),
@@ -15007,15 +15134,19 @@ export const researchActions = {
       const db = ctx.db<typeof schema>();
       const packs = await db.select().from(schema.industryPacks);
       const industryByPack = new Map(packs.map((p) => [p.id, p.industry]));
+      // 建包決策在同一批次內建立的新包也要被後續決策看見。
+      const packIdByIndustry = new Map(packs.map((p) => [p.industry, p.id]));
       const results: {
         entryId: string;
         source: string;
         decision: string;
         outcome: string;
         reasons: string[];
+        mergedInto?: string;
       }[] = [];
       let promoted = 0;
       let retired = 0;
+      let merged = 0;
       let blocked = 0;
       let failed = 0;
       let totalDurationMs = 0;
@@ -15033,13 +15164,151 @@ export const researchActions = {
           }));
         backendByHash.set(hash, raw);
       }
+      // Append a gated supplement paragraph to the target entry.
+      // Callers run mergeSupplementGateReasons first; this writes only.
+      const appendMergeSupplement = async (args2: {
+        target: EntryRow;
+        candidateId: string;
+        increment: string;
+        sourceUrls: string[];
+        sourceDate: string;
+        attachEvidence: boolean;
+      }): Promise<void> => {
+        const now = new Date();
+        const today = taipeiToday();
+        const paragraph =
+          args2.increment.length > 0
+            ? `\n\n${MERGE_SUPPLEMENT_MARKER}merged_from:${args2.candidateId}｜來源日期 ${args2.sourceDate}｜併入日期 ${today}】${args2.increment}（來源：${args2.sourceUrls.join("、")}）`
+            : `\n\n${MERGE_SUPPLEMENT_MARKER}merged_from:${args2.candidateId}｜來源日期 ${args2.sourceDate}｜併入日期 ${today}】增量與目標重複，去重後無新增段落。（來源：${args2.sourceUrls.join("、")}）`;
+        const content = args2.target.content + paragraph;
+        const review = reviewTriggerFor(args2.target.section, today);
+        const sourceUrls = args2.attachEvidence
+          ? [
+              ...new Set([
+                ...parseStringArray(args2.target.sourceUrls),
+                ...args2.sourceUrls,
+              ]),
+            ]
+          : parseStringArray(args2.target.sourceUrls);
+        await db
+          .update(schema.backgroundEntries)
+          .set({
+            content,
+            sourceUrls: JSON.stringify(sourceUrls),
+            contentHash: await packContentHash({
+              industry: industryByPack.get(args2.target.packId ?? "") ?? "",
+              layer: args2.target.valueChainLayer,
+              subclassTags: parseStringArray(args2.target.subclassTags),
+              section: args2.target.section,
+              content,
+            }),
+            verifiedDate: today,
+            reviewTrigger: review.reviewTrigger,
+            expiresAt: review.expiresAt,
+            updatedAt: now,
+          })
+          .where(eq(schema.backgroundEntries.id, args2.target.id));
+        if (args2.target.packId) {
+          await db
+            .update(schema.industryPacks)
+            .set({ lastMaintainedAt: now, updatedAt: now })
+            .where(eq(schema.industryPacks.id, args2.target.packId));
+        }
+      };
+      const loadActiveMergeTarget = async (
+        targetId: string | undefined,
+        candidateId: string,
+      ): Promise<{ target?: EntryRow; reasons: string[] }> => {
+        if (!targetId) return { reasons: ["merged_into_missing（合併須選定目標條目）"] };
+        if (targetId === candidateId)
+          return { reasons: ["merged_into_self（合併目標不可為候選本身）"] };
+        const target = (
+          await db
+            .select()
+            .from(schema.backgroundEntries)
+            .where(eq(schema.backgroundEntries.id, targetId))
+            .limit(1)
+        )[0];
+        if (!target) return { reasons: [`merged_target_not_found:${targetId}`] };
+        if (target.status !== "active")
+          return { reasons: [`merged_target_not_active:${target.status}`] };
+        return { target, reasons: [] };
+      };
       for (const d of args.decisions) {
         totalDurationMs += d.durationMs;
         let outcome = "";
         let reasons: string[] = [];
         let redLineFlags: string[] = [];
+        let mergedIntoOut: string | undefined =
+          d.decision === "merged" ? d.mergedInto : undefined;
         if (d.source === "backend_recycled") {
-          if (d.decision === "retire") {
+          if (d.decision === "merged") {
+            const raw = backendByHash.get(d.entryId.toLowerCase());
+            if (!raw) {
+              outcome = "failed";
+              reasons = ["backend_candidate_payload_missing"];
+              failed += 1;
+            } else {
+              const c = normalizeBackendCandidate(raw);
+              const { target, reasons: targetReasons } =
+                await loadActiveMergeTarget(d.mergedInto, d.entryId);
+              if (!target) {
+                outcome = "blocked_merge";
+                reasons = targetReasons;
+                redLineFlags = reasons;
+                blocked += 1;
+              } else if (
+                target.content.includes(`merged_from:${d.entryId}`)
+              ) {
+                outcome = "already_merged";
+                reasons = ["already_merged"];
+                merged += 1;
+              } else {
+                const sourceUrls = [
+                  ...new Set([
+                    ...c.sourceUrls,
+                    ...c.mechanismSources.map((x) => x.url),
+                    ...d.addedSources.map((x) => x.url),
+                  ]),
+                ];
+                const sourceDate =
+                  d.sourceDate ??
+                  (c.sourceDate ||
+                    d.addedSources.find((x) => x.date)?.date ||
+                    "");
+                const gate = mergeSupplementGateReasons({
+                  candidateContent: c.mechanism,
+                  targetContent: target.content,
+                  sourceUrls,
+                  sourceDate,
+                });
+                if (gate.reasons.length > 0) {
+                  outcome = "blocked_merge";
+                  reasons = gate.reasons;
+                  redLineFlags = reasons;
+                  blocked += 1;
+                } else {
+                  await appendMergeSupplement({
+                    target,
+                    candidateId: d.entryId,
+                    increment: gate.increment,
+                    sourceUrls,
+                    sourceDate,
+                    attachEvidence: d.attachEvidence,
+                  });
+                  outcome =
+                    gate.increment.length > 0
+                      ? "merged"
+                      : "merged_no_increment";
+                  reasons =
+                    gate.droppedSentences > 0
+                      ? [`deduped_sentences:${gate.droppedSentences}`]
+                      : [];
+                  merged += 1;
+                }
+              }
+            }
+          } else if (d.decision === "retire") {
             outcome = "retire_recorded";
             retired += 1;
           } else {
@@ -15158,22 +15427,127 @@ export const researchActions = {
             outcome = "failed";
             reasons = ["entry_not_found"];
             failed += 1;
-          } else if (entry.status !== "proposed") {
-            outcome = "failed";
-            reasons = [`entry_not_proposed:${entry.status}`];
-            failed += 1;
-          } else if (d.decision === "retire") {
+          } else if (d.decision === "merged") {
+            const { target, reasons: targetReasons } =
+              await loadActiveMergeTarget(d.mergedInto, entry.id);
+            if (!target) {
+              outcome = "blocked_merge";
+              reasons = targetReasons;
+              redLineFlags = reasons;
+              blocked += 1;
+            } else if (target.content.includes(`merged_from:${entry.id}`)) {
+              // Idempotent re-apply: paragraph already appended.
+              outcome = "already_merged";
+              reasons = ["already_merged"];
+              merged += 1;
+            } else if (
+              entry.status !== "proposed" &&
+              entry.status !== "active"
+            ) {
+              outcome = "blocked_merge";
+              reasons = [`merge_candidate_not_mergeable:${entry.status}`];
+              redLineFlags = reasons;
+              blocked += 1;
+            } else {
+              const sourceUrls = [
+                ...new Set([
+                  ...parseStringArray(entry.sourceUrls),
+                  ...parseSourceRefs(entry.mechanismSources).map((x) => x.url),
+                  ...d.addedSources.map((x) => x.url),
+                ]),
+              ];
+              const sourceDate =
+                d.sourceDate ??
+                entry.sourceDate ??
+                d.addedSources.find((x) => x.date)?.date ??
+                "";
+              const gate = mergeSupplementGateReasons({
+                candidateContent: entry.content,
+                targetContent: target.content,
+                sourceUrls,
+                sourceDate,
+              });
+              if (gate.reasons.length > 0) {
+                // Whole item blocked: candidate and target untouched,
+                // statistics decision can return to pending.
+                outcome = "blocked_merge";
+                reasons = gate.reasons;
+                redLineFlags = reasons;
+                blocked += 1;
+              } else {
+                await appendMergeSupplement({
+                  target,
+                  candidateId: entry.id,
+                  increment: gate.increment,
+                  sourceUrls,
+                  sourceDate,
+                  attachEvidence: d.attachEvidence,
+                });
+                const now = new Date();
+                await db
+                  .update(schema.backgroundEntries)
+                  .set({
+                    status: "retired",
+                    supersededBy: target.id,
+                    correctionNote: [
+                      entry.correctionNote,
+                      `merged_into:${target.id}`,
+                    ]
+                      .filter(Boolean)
+                      .join("; "),
+                    updatedAt: now,
+                  })
+                  .where(eq(schema.backgroundEntries.id, entry.id));
+                if (entry.status === "proposed") {
+                  await db
+                    .update(schema.proposals)
+                    .set({ decision: "held", decidedAt: now })
+                    .where(eq(schema.proposals.entryId, entry.id));
+                }
+                outcome =
+                  gate.increment.length > 0
+                    ? "merged"
+                    : "merged_no_increment";
+                reasons =
+                  gate.droppedSentences > 0
+                    ? [`deduped_sentences:${gate.droppedSentences}`]
+                    : [];
+                merged += 1;
+              }
+            }
+          } else if (d.decision === "retire" && entry.status === "retired") {
+            // 異常審核退役冪等（2026-12-24 Lin 定案）：已 retired
+            // 重複套用不報錯，明確回 already_retired 並計入退役數；
+            // reason／duration 照常由下方統一寫入
+            // unified_review_decisions。
+            outcome = "already_retired";
+            reasons = ["already_retired"];
+            retired += 1;
+          } else if (
+            d.decision === "retire" &&
+            (entry.status === "proposed" || entry.status === "active")
+          ) {
+            // proposed 原退役路徑＋active 異常審核退役路徑
+            // （2026-12-24 Lin 定案：名詞定義等 active 條目經異常
+            // 審核可退役為 retired、永不刪除；promote 路徑與紅線
+            // 不變，superseded／conflict 退役仍擋下回報）。
             const now = new Date();
             await db
               .update(schema.backgroundEntries)
               .set({ status: "retired", updatedAt: now })
               .where(eq(schema.backgroundEntries.id, entry.id));
-            await db
-              .update(schema.proposals)
-              .set({ decision: "held", decidedAt: now })
-              .where(eq(schema.proposals.entryId, entry.id));
+            if (entry.status === "proposed") {
+              await db
+                .update(schema.proposals)
+                .set({ decision: "held", decidedAt: now })
+                .where(eq(schema.proposals.entryId, entry.id));
+            }
             outcome = "retired";
             retired += 1;
+          } else if (entry.status !== "proposed") {
+            outcome = "failed";
+            reasons = [`entry_not_proposed:${entry.status}`];
+            failed += 1;
           } else {
             const all = await db.select().from(schema.backgroundEntries);
             const activeContents = all
@@ -15194,50 +15568,103 @@ export const researchActions = {
               const session = await loadSession(ctx, proposal.sessionId);
               if (session) origin = { code: session.code, name: session.name };
             }
-            const screen = screenEntryDeterministic(
-              entry,
-              industryByPack.get(entry.packId ?? "") ?? "",
-              activeContents,
-              origin,
-            );
-            reasons = [...screen.reasons];
-            const duplicateProposed = all.some(
-              (e) =>
-                e.id !== entry.id &&
-                e.status === "proposed" &&
-                e.packId === entry.packId &&
-                e.createdAt.getTime() < entry.createdAt.getTime() &&
-                mechanismSimilarity(entry.content, e.content) >= 0.72,
-            );
-            if (duplicateProposed) reasons.push("duplicate_proposed_mechanism");
-            redLineFlags = reasons.filter((r) => RED_LINE_REASONS.has(r));
-            if (redLineFlags.length > 0) {
-              outcome = "blocked_red_line";
+            // 建包決策套用：targetIndustry／sourceDate 先以「套用後」
+            // 的產業與來源日期跑既有 deterministic screen 與紅線，
+            // 全部通過才建包、指派 packId、寫來源日期並升格（同批
+            // 生效）；任一擋下不留下空包、pack 指派或日期寫入。
+            const targetIndustry = d.targetIndustry ?? "";
+            const existingIndustry =
+              industryByPack.get(entry.packId ?? "") ?? "";
+            if (
+              targetIndustry &&
+              entry.packId !== null &&
+              existingIndustry !== targetIndustry
+            ) {
+              // 條目已屬其他包（或 packId 指向不存在的包）：擋下回報，
+              // 不改歸屬、不寫日期。
+              outcome = "blocked";
+              reasons = [
+                `target_industry_conflict:${existingIndustry || entry.packId}`,
+              ];
+              redLineFlags = reasons;
               blocked += 1;
             } else {
-              const now = new Date();
-              await db
-                .update(schema.backgroundEntries)
-                .set({
-                  status: "active",
-                  verifiedDate: taipeiToday(),
-                  tagProvisional: 0,
-                  updatedAt: now,
-                })
-                .where(eq(schema.backgroundEntries.id, entry.id));
-              if (entry.packId) {
+              const screen = screenEntryDeterministic(
+                d.sourceDate ? { ...entry, sourceDate: d.sourceDate } : entry,
+                targetIndustry || existingIndustry,
+                activeContents,
+                origin,
+              );
+              reasons = [...screen.reasons];
+              // 目標包尚不存在時視為空包（無 proposed 可重複），不拿
+              // packId 為 null 的其他待審條目當同包重複；同批先升格者
+              // 已 active，由上面的 active 相似度紅線把關。
+              const effectivePackId = targetIndustry
+                ? (packIdByIndustry.get(targetIndustry) ??
+                  "__pending_new_pack__")
+                : entry.packId;
+              const duplicateProposed = all.some(
+                (e) =>
+                  e.id !== entry.id &&
+                  e.status === "proposed" &&
+                  e.packId === effectivePackId &&
+                  e.createdAt.getTime() < entry.createdAt.getTime() &&
+                  mechanismSimilarity(entry.content, e.content) >= 0.72,
+              );
+              if (duplicateProposed)
+                reasons.push("duplicate_proposed_mechanism");
+              redLineFlags = reasons.filter((r) => RED_LINE_REASONS.has(r));
+              if (redLineFlags.length > 0) {
+                outcome = "blocked_red_line";
+                blocked += 1;
+              } else {
+                const now = new Date();
+                let assignedPackId = entry.packId;
+                if (targetIndustry) {
+                  assignedPackId = await ensureIndustryPack(
+                    ctx,
+                    targetIndustry,
+                    "unified_review",
+                  );
+                  industryByPack.set(assignedPackId, targetIndustry);
+                  packIdByIndustry.set(targetIndustry, assignedPackId);
+                }
+                const review = d.sourceDate
+                  ? reviewTriggerFor(entry.section, d.sourceDate)
+                  : null;
                 await db
-                  .update(schema.industryPacks)
-                  .set({ lastMaintainedAt: now, updatedAt: now })
-                  .where(eq(schema.industryPacks.id, entry.packId));
+                  .update(schema.backgroundEntries)
+                  .set({
+                    status: "active",
+                    verifiedDate: taipeiToday(),
+                    tagProvisional: 0,
+                    ...(targetIndustry
+                      ? { packId: assignedPackId }
+                      : {}),
+                    ...(d.sourceDate && review
+                      ? {
+                          sourceDate: d.sourceDate,
+                          reviewTrigger: review.reviewTrigger,
+                          expiresAt: review.expiresAt,
+                        }
+                      : {}),
+                    updatedAt: now,
+                  })
+                  .where(eq(schema.backgroundEntries.id, entry.id));
+                if (assignedPackId) {
+                  await db
+                    .update(schema.industryPacks)
+                    .set({ lastMaintainedAt: now, updatedAt: now })
+                    .where(eq(schema.industryPacks.id, assignedPackId));
+                }
+                await db
+                  .update(schema.proposals)
+                  .set({ decision: "promoted", decidedAt: now })
+                  .where(eq(schema.proposals.entryId, entry.id));
+                outcome = "promoted";
+                promoted += 1;
+                reasons = screen.warnings;
               }
-              await db
-                .update(schema.proposals)
-                .set({ decision: "promoted", decidedAt: now })
-                .where(eq(schema.proposals.entryId, entry.id));
-              outcome = "promoted";
-              promoted += 1;
-              reasons = screen.warnings;
             }
           }
         }
@@ -15259,21 +15686,24 @@ export const researchActions = {
           decision: d.decision,
           outcome,
           reasons,
+          ...(mergedIntoOut ? { mergedInto: mergedIntoOut } : {}),
         });
       }
       await logEvent(ctx, null, "unified_review_decisions_applied", {
         promoted,
         retired,
+        merged,
         blocked,
         failed,
         totalDurationMs,
       });
-      if (promoted > 0 || retired > 0) ctx.invalidateQueries();
+      if (promoted > 0 || retired > 0 || merged > 0) ctx.invalidateQueries();
       return {
         ok: failed === 0 && blocked === 0,
-        message: `統一審核批次：升格 ${promoted}、退役 ${retired}、紅線擋下 ${blocked}、失敗 ${failed}；審核耗時合計 ${totalDurationMs} ms 已記錄。`,
+        message: `統一審核批次：升格 ${promoted}、退役 ${retired}、合併補充 ${merged}、擋下 ${blocked}、失敗 ${failed}；審核耗時合計 ${totalDurationMs} ms 已記錄。`,
         promoted,
         retired,
+        merged,
         blocked,
         failed,
         totalDurationMs,
@@ -15539,13 +15969,18 @@ export const researchActions = {
           >
         >,
       ) => {
-        const succeeded = result.promoted + result.retired;
+        const succeeded = result.promoted + result.retired + result.merged;
         const blocked = result.blocked + result.failed;
         report.succeeded += succeeded;
         report.blocked += blocked;
         for (const r of result.results) {
           if (r.outcome.startsWith("promoted")) report.promoted.push(r.entryId);
-          else if (r.outcome.startsWith("retire"))
+          else if (
+            r.outcome.startsWith("retire") ||
+            r.outcome === "already_retired" ||
+            r.outcome.startsWith("merged") ||
+            r.outcome === "already_merged"
+          )
             report.retired.push(r.entryId);
           else
             report.blockedDetails.push({

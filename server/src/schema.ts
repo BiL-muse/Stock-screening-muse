@@ -970,7 +970,7 @@ export const unifiedReviewDecisions = sqliteTable("unified_review_decisions", {
   source: text("source", {
     enum: ["local_proposed", "local_report", "backend_recycled"],
   }).notNull(),
-  decision: text("decision", { enum: ["promote", "retire"] }).notNull(),
+  decision: text("decision", { enum: ["promote", "retire", "merged"] }).notNull(),
   outcome: text("outcome").notNull().default(""),
   reason: text("reason").notNull().default(""),
   durationMs: integer("duration_ms").notNull().default(0),
