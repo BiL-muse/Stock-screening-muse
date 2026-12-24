@@ -1,0 +1,7 @@
+# Local opt-in sync state: never commit or copy into the GitHub repo.
+# sync-lock.json is the fail-closed local lock (developer local: lock:true);
+# sync-state.json contains the anonymous install key.
+.sync/
+sync-lock.json
+sync-state.json
+sync-config.json

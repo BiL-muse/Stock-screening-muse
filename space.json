@@ -1,0 +1,8 @@
+{
+  "description": "A stock screening and analysis interface for US and Taiwan stocks that fell sharply, with editable screening conditions and per-stock fundamental analysis.",
+  "entry": "client/dist/index.html",
+  "name": "標的篩選與分析",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "mei-gu-tai-gu-die-shen-biao-de-shai-xuan-yu-fen-xi"
+}

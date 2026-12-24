@@ -1,0 +1,83 @@
+@import "tailwindcss";
+@import "tailwindcss-safe-area";
+
+@theme {
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 14px;
+  --text-sm--line-height: 20px;
+  --text-base: 16px;
+  --text-base--line-height: 24px;
+  --text-lg: 18px;
+  --text-lg--line-height: 28px;
+  --text-xl: 20px;
+  --text-xl--line-height: 28px;
+  --text-2xl: 24px;
+  --text-2xl--line-height: 32px;
+  --text-3xl: 30px;
+  --text-3xl--line-height: 36px;
+}
+
+:root {
+  color-scheme: light dark;
+  --bg: #f4f5f7;
+  --surface: #fbfbfc;
+  --surface-alt: #eef0f3;
+  --text: #14181f;
+  --dim: #5b6472;
+  --border: #dde1e8;
+  --accent: #14181f;
+  --on-accent: #fbfbfc;
+  --down: #b42318;
+  --down-bg: #fdf0ee;
+  --teal: #0e7490;
+  --teal-bg: #e8f4f8;
+  --amber: #b45309;
+  --amber-bg: #fdf3e3;
+  --radius: 10px;
+  --space-surface: var(--surface);
+  --space-surface-alt: var(--surface-alt);
+  --space-muted: var(--dim);
+  --space-border: var(--border);
+  --space-accent: var(--accent);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0d0f13;
+    --surface: #161a21;
+    --surface-alt: #1e242e;
+    --text: #eceef2;
+    --dim: #9aa3b2;
+    --border: #2a313d;
+    --accent: #eceef2;
+    --on-accent: #14181f;
+    --down: #f0806f;
+    --down-bg: #2c1a17;
+    --teal: #4cc3dd;
+    --teal-bg: #12262e;
+    --amber: #e8a34c;
+    --amber-bg: #2b2113;
+  }
+}
+
+body {
+  font-family: "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", system-ui,
+    sans-serif;
+}
+
+.num {
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Phone tap targets: at least 36px tall. */
+@layer base {
+  button,
+  [role="button"],
+  select,
+  summary,
+  input:not([type="checkbox"], [type="radio"]) {
+    min-height: 2.25rem;
+  }
+}

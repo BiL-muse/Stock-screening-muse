@@ -1,0 +1,5 @@
+name: "stock_article_critique_tracking"
+title: "個股投資文章點評與持續追蹤"
+description: "當使用者提供個股投資觀點文章或要求點評公司財務、產品定位與發展策略時，以專業投顧角度查核事實、批判論點、建立可證偽假設，並在使用者要求時設定定期追蹤與決定性資訊通知。"
+category: "Work and knowledge"
+include_in_prompt: true

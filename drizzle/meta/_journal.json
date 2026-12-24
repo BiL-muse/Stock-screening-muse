@@ -1,0 +1,230 @@
+{
+  "version": "7",
+  "dialect": "sqlite",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "6",
+      "when": 1797402115790,
+      "tag": "0001_initial",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1797402115790,
+      "tag": "0002_settings_table_drop_scaffold_entries",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1797403474795,
+      "tag": "0003_add_tracked_stocks",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1797404793889,
+      "tag": "0004_add_removed_tracking_tombstones",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1797405937552,
+      "tag": "0005_add_screening_state",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1797407031733,
+      "tag": "0006_add_screening_analyses_and_analysis_progress",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1797553871704,
+      "tag": "0007_add_featured_state",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1797580690940,
+      "tag": "0008_add_research_tables",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1797585435323,
+      "tag": "0009_research_grading_status",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "6",
+      "when": 1797591760933,
+      "tag": "0010_research_followups",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1797592703233,
+      "tag": "0011_add_ui_state",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "6",
+      "when": 1797594259379,
+      "tag": "0012_conclusion_weakness_summary",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1797598096101,
+      "tag": "0013_research_stage_question_generation",
+      "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "6",
+      "when": 1797602071304,
+      "tag": "0014_targeted_retest_generation",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "6",
+      "when": 1797636714416,
+      "tag": "0015_b0_audit_marks_and_tracking_schedule_ops",
+      "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "6",
+      "when": 1797849247589,
+      "tag": "0016_research_complete_flag",
+      "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "6",
+      "when": 1797858401664,
+      "tag": "0017_add_sync_client_state",
+      "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "6",
+      "when": 1797859954460,
+      "tag": "0018_add_sync_register_claim",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "6",
+      "when": 1797882726309,
+      "tag": "0019_add_list_release_state",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "6",
+      "when": 1797886326309,
+      "tag": "0020_add_universe_joins",
+      "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "6",
+      "when": 1797926693519,
+      "tag": "0021_tracking_schedule_ops_outbox",
+      "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "6",
+      "when": 1797934473580,
+      "tag": "0022_add_moat_evidence_pack",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "6",
+      "when": 1797938073580,
+      "tag": "0023_add_value_chain_layer",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "6",
+      "when": 1797990126512,
+      "tag": "0024_add_tracking_schedule_config",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "6",
+      "when": 1797991000000,
+      "tag": "0025_add_subclass_coverage",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "6",
+      "when": 1797990942157,
+      "tag": "0026_pack_snapshot_recycle_applicability",
+      "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "6",
+      "when": 1798007327358,
+      "tag": "0027_research_viewpoint_phase1",
+      "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "6",
+      "when": 1798013687476,
+      "tag": "0028_research_recheck_questions",
+      "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "6",
+      "when": 1798023959705,
+      "tag": "0029_add_tracking_latest_price",
+      "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "6",
+      "when": 1798025288619,
+      "tag": "0030_add_price_refresh_state",
+      "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "6",
+      "when": 1798032997380,
+      "tag": "0031_report_sedimentation_and_unified_review",
+      "breakpoints": true
+    },
+    {
+      "idx": 31,
+      "version": "6",
+      "when": 1798048010761,
+      "tag": "0032_add_install_operations",
+      "breakpoints": true
+    }
+  ]
+}
