@@ -3346,8 +3346,6 @@ export function App() {
   const newInMatched = matched.filter((x) =>
     newKeySet.has(stockKey(x.stock)),
   ).length;
-  const matchedUS = matched.filter((x) => x.stock.market === "US").length;
-  const matchedTW = matched.length - matchedUS;
   // Tracked stocks are unconditionally in the screening list: every stock
   // on the tracking list that is in the universe shows in the default list
   // and gets an analysis, whether or not it passes the drawdown/low
@@ -4146,12 +4144,17 @@ export function App() {
             <section aria-label="篩選結果摘要">
               <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
                 <span className="text-3xl font-bold">
-                  <span className="num">{matched.length}</span>
-                  <span className="ml-1 text-base font-medium">檔符合</span>
+                  <span className="num">{listPool.length}</span>
+                  <span className="ml-1 text-base font-medium">檔在清單</span>
                 </span>
                 <span className="text-sm text-[var(--dim)]">
-                  美股 <span className="num">{matchedUS}</span>・台股{" "}
-                  <span className="num">{matchedTW}</span>
+                  美股 <span className="num">{listUS}</span>・台股{" "}
+                  <span className="num">{listTW}</span>（符合條件{" "}
+                  <span className="num">{matched.length}</span> 檔
+                  {listPool.length !== matched.length
+                    ? `，差額為追蹤／加入母體無條件列入與追蹤來源未追蹤排除的淨額`
+                    : ""}
+                  ）
                 </span>
               </div>
               <p className="mt-1 text-sm text-[var(--dim)]" role="status">

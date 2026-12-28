@@ -1,0 +1,6 @@
+# Ed25519 release public key for data-bundle manifest signatures.
+# Verify with data-pipeline/verify_release.py. Fingerprint = sha256(raw public key bytes).
+# Rotated 2026-12-24 with maintainer approval (original private key not on this machine).
+algorithm: Ed25519
+public_key_hex: 27ba99dd4a5d5dd17367f4cc396e5495704a538e724919bac5ea485c4d8e7ab8
+fingerprint_sha256: b1bc141a73571bb569058d14211beb4aef36f93fe7380daa42cc16448e48f3ab

@@ -366,7 +366,7 @@ function isValueChainLayer(v: string | null | undefined): v is ValueChainLayer {
 // entries never auto-add vocabulary. Unknown tags are rejected at the
 // marking actions until owner confirms the vocabulary addition (code
 // change + version bump). Cap 8 tags per pack.
-const SUBCLASS_VOCAB_VERSION = 1;
+const SUBCLASS_VOCAB_VERSION = 2;
 const SUBCLASS_VOCABULARY: Record<string, { tag: string; label: string }[]> = {
   "通信網路業": [
     { tag: "active-laser", label: "主動雷射／光源元件" },
@@ -385,6 +385,20 @@ const SUBCLASS_VOCABULARY: Record<string, { tag: string; label: string }[]> = {
   "網路媒體業": [
     { tag: "social-forum", label: "論壇／社群平台" },
     { tag: "ad-platform", label: "廣告平台" },
+  ],
+  // v2（2026-12-26 確認）：英文 kebab 正規化，全數新增。
+  "半導體業": [
+    { tag: "mature-foundry", label: "成熟製程代工" },
+    { tag: "capex-cycle", label: "資本支出週期" },
+    { tag: "specialty-process", label: "特殊製程" },
+    { tag: "silicon-photonics", label: "矽光子" },
+    { tag: "advanced-packaging", label: "先進封裝" },
+    { tag: "nand", label: "NAND 快閃記憶體" },
+    { tag: "memory", label: "記憶體" },
+    { tag: "long-term-contract", label: "長約" },
+    { tag: "enterprise-ssd", label: "企業級 SSD" },
+    { tag: "ai-inference", label: "AI 推論" },
+    { tag: "consumer-electronics", label: "消費性電子" },
   ],
 };
 function vocabTagsFor(industry: string): string[] {
@@ -1539,7 +1553,7 @@ function canonicalIndustry(value: string | null | undefined): string | null {
 }
 
 // Sector-level universe labels (the first block of the map above).
-// Strict classification （三未通過修正 D, 使用者 2026-12-22): a sector hit
+// Strict classification （三未通過修正 D, 2026-12-22): a sector hit
 // alone never creates/joins a pack — MDLN landed in 生技醫療業 via the
 // Health Care sector fallback while its sub_industry was unmapped.
 // New classifications require a sub_industry (or specific industry)
@@ -1963,18 +1977,22 @@ export async function maybeTriggerExtraction(
     const logs = await db
       .select()
       .from(schema.researchLog)
-      .where(eq(schema.researchLog.eventType, "extraction_triggered"));
-    const recent = logs.some((l) => {
-      if (Date.now() - l.createdAt.getTime() > 7 * 24 * 3600 * 1000)
-        return false;
-      try {
-        const p = JSON.parse(l.payload) as Record<string, unknown>;
-        return p.code === input.code && p.market === input.market;
-      } catch {
-        return false;
-      }
-    });
-    if (recent)
+      .where(
+        inArray(schema.researchLog.eventType, [
+          "extraction_triggered",
+          "extraction_failed",
+        ]),
+      );
+    // Each failed dispatch cancels the trigger logged just before it, so
+    // a failure never blocks the next trigger for the 7-day window.
+    let activeTriggers = 0;
+    for (const l of logs) {
+      if (Date.now() - l.createdAt.getTime() > 7 * 24 * 3600 * 1000) continue;
+      const p = parseJson<Record<string, unknown>>(l.payload, {});
+      if (p.code !== input.code || p.market !== input.market) continue;
+      activeTriggers += l.eventType === "extraction_triggered" ? 1 : -1;
+    }
+    if (activeTriggers > 0)
       return { ok: true, message: "7 日內已觸發抽取，不重複派工。" };
     const prompt = [
       `任務：統一抽取 skill ${EXTRACTION_SKILL_VERSION}（使用者端先篩選，產業包回收配送提案 5.5）— 為 ${input.code} ${input.name}（${input.market}，產業 ${input.industry || "待分類"}）抽取產業層機制候選，觸發原因：${input.trigger === "research_decided" ? "調研決策完成" : "追蹤更新"}。`,
@@ -8026,7 +8044,7 @@ async function spawnResearchPromote(
 }
 
 // --- Grading calibration measurement （複用分類評分計劃階段三） --------
-// Strict 2-point threshold is accepted (使用者 2026-12-22); what gets
+// Strict 2-point threshold is accepted (2026-12-22); what gets
 // measured is execution consistency. Anchor answers (from real past
 // records, expected score registered in advance) are blind-regraded
 // and each result recorded here: consistency rate, off-by->=1 count,
@@ -8146,7 +8164,7 @@ async function fillReusePlans(
 // counts enter measurement separately from the formal totals. The
 // formal path (general UI, no testMode) allows one replay per stock
 // per day (Taipei) to cap search burn; an explicit testMode replay
-// (2026-12-22, 使用者-authorized for E4 verification) is unlimited,
+// (2026-12-22, user-authorized for E4 verification) is unlimited,
 // never consumes the formal quota, and is labelled testMode +
 // startedAt in every replay log phase. Completed records split
 // candidateReferenceRate (deterministic precheck, may inflate) from
@@ -8924,7 +8942,7 @@ async function maybeStartColdStartReplenishment(
 
 
 // --- Deep-report sedimentation + unified review （深度報告沉澱產業包提案，
-// 使用者 2026-12-23 授權實作） -------------------------------------------------
+// 2026-12-23 授權實作） -------------------------------------------------
 // Local master-pack sedimentation is a separate path from backend
 // recycling: report write (saveScreeningAnalysis / universe-join
 // write-back) registers the report hash + industry mapping, the
@@ -9015,7 +9033,7 @@ async function sha256Hex(text: string): Promise<string> {
     .join("");
 }
 
-/** Review cadence (使用者 2026-12-23): supply/demand + pricing 90 days,
+/** Review cadence (2026-12-23): supply/demand + pricing 90 days,
  *  glossary no expiry (sources still required), everything else 1 year.
  *  Counted from source_date when known, else from today. */
 function reviewTriggerFor(
@@ -15516,7 +15534,7 @@ export const researchActions = {
               }
             }
           } else if (d.decision === "retire" && entry.status === "retired") {
-            // 異常審核退役冪等（2026-12-24 Lin 定案）：已 retired
+            // 異常審核退役冪等（2026-12-24 定案）：已 retired
             // 重複套用不報錯，明確回 already_retired 並計入退役數；
             // reason／duration 照常由下方統一寫入
             // unified_review_decisions。
@@ -15528,7 +15546,7 @@ export const researchActions = {
             (entry.status === "proposed" || entry.status === "active")
           ) {
             // proposed 原退役路徑＋active 異常審核退役路徑
-            // （2026-12-24 Lin 定案：名詞定義等 active 條目經異常
+            // （2026-12-24 定案：名詞定義等 active 條目經異常
             // 審核可退役為 retired、永不刪除；promote 路徑與紅線
             // 不變，superseded／conflict 退役仍擋下回報）。
             const now = new Date();

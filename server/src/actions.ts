@@ -3,14 +3,14 @@
 // The screening universe (721 stocks: the original US S&P 500 ∪ Nasdaq-100
 // and Taiwan top-200-by-market-cap universe plus tracked stocks that are
 // not in it — PATH, U, 6209, marked source="tracking" — per 方案一） and
-// the 23 deep analyses (initial 20 plus the three tracked stocks' critiques)
-// are a fixed 2026-12-16 research snapshot bundled with the client, so
+// the bundled deep analyses (empty in this repo; list/report data
+// arrives only from the backend release after sync consent), so
 // filtering and re-screening happen instantly on the device. The weekly
 // refresh re-fetches the original universe plus the then-current tracking
 // list, so tracked additions/removals sync into the universe on refresh.
 
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { and, asc, desc, eq, inArray, ne } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import * as schema from "./schema";
 import {
 emptyDetail,
@@ -1018,16 +1018,11 @@ async function withTrackingExtras(
 // interface only displays them and never queries the subscription itself.
 // ---------------------------------------------------------------------------
 
-// The 23 stocks deep-analyzed in the bundled 2026-12-16 research snapshot:
-// the initial 20 plus the tracked stocks added to the universe （方案一）
-// with their tracking critiques mounted (PATH, U, 6209).
-const BUNDLED_ANALYZED_KEYS: string[] = [
-  "US:SNDK", "US:INTC", "US:MRVL", "US:ARM", "US:DELL",
-  "US:NBIS", "US:MSTR", "US:CRWV", "US:COIN", "US:NOW",
-  "TW:6274", "TW:8046", "TW:6488", "TW:5274", "TW:2059",
-  "TW:3189", "TW:7769", "TW:3037", "TW:2360", "TW:6531",
-  "US:PATH", "US:U", "TW:6209",
-];
+// Stocks deep-analyzed in the bundled baseline snapshot (empty in
+// this repo). The key set is derived from the bundled
+// baseline data itself — see BUNDLED_ANALYSES below, next to
+// BASELINE_DATA — so applying a newer baseline bundle updates the
+// analyzed list without a hand-maintained key list drifting behind it.
 
 const httpUrlSchema = z
   .string()
@@ -2565,7 +2560,7 @@ function trimFeaturedFile(
 }
 
 // Bundled baseline content lives server-side only (2026-12-22 security
-// fix): the screening universe, featured snapshot and 23 baseline
+// fix): the screening universe, featured snapshot and baseline
 // analyses are NOT in the client bundle, so an unconsented install
 // cannot extract list/report content from the delivered JavaScript.
 // Locked/consented installs receive the baseline through the gated
@@ -2600,6 +2595,27 @@ function baselineAnalysis(
   });
   return parsed.success ? normalizeScreeningAnalysis(parsed.data) : null;
 }
+// Parsed bundled analyses by `US:CODE` / `TW:CODE` key, computed once at
+// module load: getAnalysisProgress reads the analyzed key set, dates and
+// investment tags from here instead of re-parsing the whole bundle
+// on every call. Entries that fail the
+// analysis schema are excluded, so a malformed bundled entry shows as
+// pending rather than analyzed-but-unreadable.
+const BUNDLED_ANALYSES: Map<string, ScreeningAnalysis> = (() => {
+  const map = new Map<string, ScreeningAnalysis>();
+  for (const raw of BASELINE_DATA.analyses) {
+    if (typeof raw.code !== "string" || typeof raw.market !== "string") {
+      continue;
+    }
+    if (raw.market !== "US" && raw.market !== "TW") continue;
+    const key = analysisKey(raw.market, raw.code);
+    if (map.has(key)) continue;
+    const parsed = baselineAnalysis(raw.market, raw.code);
+    if (parsed) map.set(key, parsed);
+  }
+  return map;
+})();
+const BUNDLED_ANALYZED_KEYS: string[] = [...BUNDLED_ANALYSES.keys()];
 
 const getFeaturedResponse = z.object({
   snapshot: featuredSnapshotSchema.nullable(),
@@ -3688,7 +3704,9 @@ function goodFriday(year: number): string {
 function isUsMarketHoliday(date: string): boolean {
   const year = Number(date.slice(0, 4));
   const holidays = new Set<string>([
-    observedFixed(year, 1, 1), // New Year's Day
+    // New Year's Day: a Sunday moves to Monday, but a Saturday is not
+    // observed at all (NYSE Rule 7.2) — Dec 31 stays a trading day.
+    observedFixed(year, 1, 1),
     nthWeekdayOfMonth(year, 1, 1, 3), // MLK Day
     nthWeekdayOfMonth(year, 2, 1, 3), // Presidents Day
     goodFriday(year),
@@ -3698,8 +3716,6 @@ function isUsMarketHoliday(date: string): boolean {
     nthWeekdayOfMonth(year, 9, 1, 1), // Labor Day
     nthWeekdayOfMonth(year, 11, 4, 4), // Thanksgiving
     observedFixed(year, 12, 25), // Christmas
-    // Jan 1 next year observed on Dec 31 when it falls on Saturday.
-    observedFixed(year + 1, 1, 1),
   ]);
   return holidays.has(date);
 }
@@ -3707,9 +3723,15 @@ function isUsMarketHoliday(date: string): boolean {
 /** Fixed-date TWSE holidays (lunar/observed ones are learned from
  *  fetch results instead — see the attempt state). */
 function isTwMarketHoliday(date: string): boolean {
-  return ["01-01", "02-28", "05-01", "10-10", "12-25"].includes(
-    date.slice(5),
-  );
+  return [
+    "01-01",
+    "02-28",
+    "05-01",
+    "09-28", // since 2025
+    "10-10",
+    "10-25", // since 2025
+    "12-25", // since 2025
+  ].includes(date.slice(5));
 }
 
 function isTradingDay(market: "US" | "TW", date: string): boolean {
@@ -4100,7 +4122,7 @@ export const Actions = {
 
   getFeatured: defineAction({
     description:
-      "Returns the latest saved v19 精選 snapshot (per-stock A/B/未達 grade, degraded four-dimension score and components, major risk, risk/reward or 未估值， next verification point), or null while the bundled 2026-12-18 baseline is in use. Note: the snapshot's is_tracking / risk_reward / next_verification reflect the tracking list at computation time; the interface overlays the live tracking list when displaying （追蹤增減即時反映、風報比由追蹤紀錄帶入）, so read getTracking for the current tracked section.",
+      "Returns the latest saved v19 精選 snapshot (per-stock A/B/未達 grade, degraded four-dimension score and components, major risk, risk/reward or 未估值， next verification point), or null while the bundled empty baseline is in use. Note: the snapshot's is_tracking / risk_reward / next_verification reflect the tracking list at computation time; the interface overlays the live tracking list when displaying （追蹤增減即時反映、風報比由追蹤紀錄帶入）, so read getTracking for the current tracked section.",
     request: z.object({}),
     response: getFeaturedResponse,
     privileged: SYNC_PRIVILEGED,
@@ -4273,7 +4295,7 @@ export const Actions = {
 
   getScreening: defineAction({
     description:
-      "Returns the latest weekly-refreshed screening universe (null while still on the bundled 2026-12-16 baseline; the universe is the original US S&P 500 ∪ Nasdaq-100 / Taiwan top-200 plus tracked stocks marked source=tracking plus user-joined stocks marked source=joined — joined stocks are filtered server-side to only those this install itself joined via joinUniverse (universe_joins) or currently tracks, so other users' joined stocks never display; source is a filtering/management field and must not be shown as an official/joined label), the NEW newcomer keys with first-seen dates, added/removed counts from the last update, and refresh status/error.",
+      "Returns the latest weekly-refreshed screening universe (null while still on the bundled empty baseline; the universe is the original US S&P 500 ∪ Nasdaq-100 / Taiwan top-200 plus tracked stocks marked source=tracking plus user-joined stocks marked source=joined — joined stocks are filtered server-side to only those this install itself joined via joinUniverse (universe_joins) or currently tracks, so other users' joined stocks never display; source is a filtering/management field and must not be shown as an official/joined label), the NEW newcomer keys with first-seen dates, added/removed counts from the last update, and refresh status/error.",
     request: z.object({}),
     response: screeningResponse,
     privileged: SYNC_PRIVILEGED,
@@ -4639,7 +4661,7 @@ export const Actions = {
 
   saveScreeningAnalysis: defineAction({
     description:
-      "Writes deep-analysis results for screening-list stocks (single stock via `analysis`, or a batch via `analyses`), in the same format as the existing 23 analyses (initial 20 plus tracked additions PATH/U/6209, which already carry their tracking critiques and do not need queue analysis): code, name, market, analysis_date, past-year financial trend (financials_1y summary + quarterly metrics), earnings-call key messages, industry cycle, product positioning / R&D strategy, operating strategy, challenges, opportunities, key verification indicators, and source links. Content must follow the analysis dimensions enabled in 管理頁 (read them via getSettings step2.dimensions; custom-dimension content goes in dimension_contents under the dimension's exact name; the built-in 投資屬性 dimension's note lists the fixed 12-tag vocabulary and per-tag criteria and must stay in sync with investment_tags). Also classify each stock's 投資屬性 in `investment_tags`: 2–3 tags from the fixed vocabulary 成長型／價值型／景氣循環型／轉機修復型／現金牛型／股息型／題材敘事型／高波動型／客戶集中風險／槓桿/現金流風險／估值偏高／基本面穩健， judged from the analysis (e.g. high revenue growth with expanding margins = 成長型, low valuation with stable cash flow = 價值型／現金牛型, cycle peak/trough = 景氣循環型, loss-to-profit or restructuring = 轉機修復型, single-customer revenue share high = 客戶集中風險, negative FCF or high debt = 槓桿/現金流風險); Also write `investment_tag_basis`: one sentence per tag citing a concrete fact from the analysis (revenue growth rate, gross/operating margin, customer revenue share, FCF/debt, cycle position). The tags show as up to 3 representative badges on the featured （精選） and screening lists, with basis on the stock page, and are filterable; when tags or basis are omitted they are derived from the analysis text on read, so every analyzed stock page shows 2–3 tags with basis. A written stock flips from 待分析 to 已分析 in the screening list and its page shows the full analysis; re-writing the same code overwrites with the newer version and its analysis date. The optional `progress` field lets the scheduling task report queue status and free-plan weekly usage % (reference only; never pause the queue based on usage percentage) in the same call. Each written report also hits the sedimentation trigger （深度報告沉澱）: its content hash and industry mapping are registered locally (identical rewrite deduped, unmapped industry to the pending-vocabulary queue, no pack auto-created) and the response message says whether up to 2 gap-filling mechanism candidates may be submitted via submitReportSedimentationCandidates at generation time — proposed only, never auto-promoted, never through backend recycling.",
+      "Writes deep-analysis results for screening-list stocks (single stock via `analysis`, or a batch via `analyses`), in the same format as the existing bundled analyses: code, name, market, analysis_date, past-year financial trend (financials_1y summary + quarterly metrics), earnings-call key messages, industry cycle, product positioning / R&D strategy, operating strategy, challenges, opportunities, key verification indicators, and source links. Content must follow the analysis dimensions enabled in 管理頁 (read them via getSettings step2.dimensions; custom-dimension content goes in dimension_contents under the dimension's exact name; the built-in 投資屬性 dimension's note lists the fixed 12-tag vocabulary and per-tag criteria and must stay in sync with investment_tags). Also classify each stock's 投資屬性 in `investment_tags`: 2–3 tags from the fixed vocabulary 成長型／價值型／景氣循環型／轉機修復型／現金牛型／股息型／題材敘事型／高波動型／客戶集中風險／槓桿/現金流風險／估值偏高／基本面穩健， judged from the analysis (e.g. high revenue growth with expanding margins = 成長型, low valuation with stable cash flow = 價值型／現金牛型, cycle peak/trough = 景氣循環型, loss-to-profit or restructuring = 轉機修復型, single-customer revenue share high = 客戶集中風險, negative FCF or high debt = 槓桿/現金流風險); Also write `investment_tag_basis`: one sentence per tag citing a concrete fact from the analysis (revenue growth rate, gross/operating margin, customer revenue share, FCF/debt, cycle position). The tags show as up to 3 representative badges on the featured （精選） and screening lists, with basis on the stock page, and are filterable; when tags or basis are omitted they are derived from the analysis text on read, so every analyzed stock page shows 2–3 tags with basis. A written stock flips from 待分析 to 已分析 in the screening list and its page shows the full analysis; re-writing the same code overwrites with the newer version and its analysis date. The optional `progress` field lets the scheduling task report queue status and free-plan weekly usage % (reference only; never pause the queue based on usage percentage) in the same call. Each written report also hits the sedimentation trigger （深度報告沉澱）: its content hash and industry mapping are registered locally (identical rewrite deduped, unmapped industry to the pending-vocabulary queue, no pack auto-created) and the response message says whether up to 2 gap-filling mechanism candidates may be submitted via submitReportSedimentationCandidates at generation time — proposed only, never auto-promoted, never through backend recycling.",
     request: z.object({
       analysis: screeningAnalysisSchema.optional(),
       analyses: z.array(screeningAnalysisSchema).min(1).max(20).optional(),
@@ -4773,7 +4795,7 @@ export const Actions = {
 
   getAnalysisProgress: defineAction({
     description:
-      "Returns deep-analysis progress for the screening list: analyzed / pending / total counts against the current list (condition passers plus every tracked stock in the universe, which is listed and analyzed unconditionally; including the bundled 23: initial 20 plus tracked additions PATH/U/6209), pendingTrackedKeys (tracked stocks still awaiting analysis — the queue analyzes these first), the stored-analysis keys, the most recently completed stocks with their analysis dates, and the queue status plus free-plan weekly usage percentage (reference only) as last reported by the scheduling task.",
+      "Returns deep-analysis progress for the screening list: analyzed / pending / total counts against the current list (condition passers plus every tracked stock in the universe, which is listed and analyzed unconditionally; including any bundled baseline analyses), pendingTrackedKeys (tracked stocks still awaiting analysis — the queue analyzes these first), the stored-analysis keys, the most recently completed stocks with their analysis dates, and the queue status plus free-plan weekly usage percentage (reference only) as last reported by the scheduling task.",
     request: z.object({}),
     response: analysisProgressResponse,
     privileged: SYNC_PRIVILEGED,
@@ -4854,14 +4876,10 @@ export const Actions = {
         }
       }
       const analysisDates: Record<string, string> = {};
-      for (const key of BUNDLED_ANALYZED_KEYS) {
-        const [market, code] = key.split(":") as ["US" | "TW", string];
-        const bundled = baselineAnalysis(market, code ?? "");
-        if (bundled) {
-          analysisDates[key] = bundled.analysis_date;
-          if (!investmentTags[key]) {
-            investmentTags[key] = resolveInvestmentTags(bundled);
-          }
+      for (const [key, bundled] of BUNDLED_ANALYSES) {
+        analysisDates[key] = bundled.analysis_date;
+        if (!investmentTags[key]) {
+          investmentTags[key] = resolveInvestmentTags(bundled);
         }
       }
       for (const row of rows) analysisDates[row.id] = row.analysisDate;
@@ -4871,9 +4889,7 @@ export const Actions = {
         .toISOString()
         .slice(0, 10);
       const staleCount = listKeys.filter((k) => {
-        const d =
-          analysisDates[k] ??
-          (BUNDLED_ANALYZED_KEYS.includes(k) ? "2026-12-16" : undefined);
+        const d = analysisDates[k];
         return d !== undefined && d < staleCutoff;
       }).length;
       return {
@@ -5442,7 +5458,7 @@ export const Actions = {
             : null;
       const now = new Date();
       // Apply atomically where the driver allows: screening + featured
-      // + central conditions + release record in one batch, then the
+      // + central conditions + release record in one batch, after the
       // analyses upserts. Tracking / research / sync tables untouched.
       const statements: Parameters<typeof db.batch>[0][number][] = [
         db
@@ -5507,8 +5523,8 @@ export const Actions = {
         // bundled default step1 already matches central until changed,
         // and conditionsUsed above carries the applied step1).
       }
-      const [firstStmt, ...restStmts] = statements;
-      if (firstStmt) await db.batch([firstStmt, ...restStmts]);
+      // Analyses go first: the batch below marks the release as applied, and
+      // an interruption after that mark would never be retried.
       const byKey = new Map<string, ScreeningAnalysis>();
       for (const item of analysesParsed.data) {
         const normalized = normalizeScreeningAnalysis(item);
@@ -5529,6 +5545,8 @@ export const Actions = {
           })
           .onConflictDoUpdate({
             target: schema.screeningAnalyses.id,
+            // A newer on-demand report outlives an older weekly one.
+            setWhere: sql`${schema.screeningAnalyses.analysisDate} <= excluded.analysis_date`,
             set: {
               code: a.code,
               market: a.market,
@@ -5539,6 +5557,8 @@ export const Actions = {
             },
           });
       }
+      const [firstStmt, ...restStmts] = statements;
+      if (firstStmt) await db.batch([firstStmt, ...restStmts]);
       // Industry-pack snapshot （階段 B): optional in the bundle; merge
       // local-first after the list apply. A snapshot problem never
       // rejects the release — lists/reports already applied stand,
@@ -5584,6 +5604,123 @@ export const Actions = {
             ? mergedPackExpired(payload.industry_packs)
             : prevPackExpired,
         ),
+      };
+    },
+  }),
+
+  advanceLocalReleaseMetadata: defineAction({
+    description:
+      "Locked-mode local metadata advance (2026-12-28 P1-C): after the local production install has already applied a release's screening/featured/pack content locally, records that release sequence in list_release_state (appliedReleaseId, base dates, publishedAt) and pack_snapshot_state (sequence, vocabVersion, entryCount, publishedAt) so getSyncStatus stops lagging the applied data. Locked installs only — consented/denied installs are refused (their metadata advances through checkListRelease). Sends nothing anywhere, never touches sync consent/lock state, tracking, research, screening or pack entries; only the two single-row metadata states are written, in one batch, preserving unrelated columns (price-refresh state, pack conflict/shadow/retired counts). A sequence older than either recorded state is refused with zero writes; re-advancing to the same sequence is idempotent.",
+    privileged: SYNC_PRIVILEGED,
+    request: z.object({
+      sequence: z.number().int().positive(),
+      baseDates: z.object({
+        US: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+        TW: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      }),
+      publishedAt: z.string().trim().min(1).max(64),
+      packEntryCount: z.number().int().min(0).max(5000),
+      packVocabVersion: z.number().int().min(0).max(100),
+      packPublishedAt: z.string().trim().min(1).max(64),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      message: z.string(),
+      appliedReleaseId: z.string().nullable(),
+      packSequence: z.number().nullable(),
+      packEntryCount: z.number(),
+      packVocabVersion: z.number(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const [relRows, packRows] = await Promise.all([
+        db
+          .select()
+          .from(schema.listReleaseState)
+          .where(eq(schema.listReleaseState.id, 1))
+          .limit(1),
+        db
+          .select()
+          .from(schema.packSnapshotState)
+          .where(eq(schema.packSnapshotState.id, 1))
+          .limit(1),
+      ]);
+      const prevRel = relRows[0];
+      const prevPack = packRows[0];
+      const prevSeq =
+        prevRel?.appliedReleaseId && /^\d+$/.test(prevRel.appliedReleaseId)
+          ? Number(prevRel.appliedReleaseId)
+          : null;
+      const refuse = (message: string) => ({
+        ok: false,
+        message,
+        appliedReleaseId: prevRel?.appliedReleaseId ?? null,
+        packSequence: prevPack?.sequence ?? null,
+        packEntryCount: prevPack?.entryCount ?? 0,
+        packVocabVersion: prevPack?.vocabVersion ?? 0,
+      });
+      if ((await getListAccess(ctx)) !== "locked") {
+        return refuse(
+          "僅本地鎖定安裝可本地推進 release metadata；已同意／未同意安裝經 checkListRelease 推進，未寫入任何資料。",
+        );
+      }
+      if (
+        (prevSeq !== null && args.sequence < prevSeq) ||
+        (prevPack?.sequence != null && args.sequence < prevPack.sequence)
+      ) {
+        return refuse(
+          `sequence ${args.sequence} 舊於已記錄狀態（release ${prevSeq ?? "—"}／pack ${prevPack?.sequence ?? "—"}），未寫入任何資料。`,
+        );
+      }
+      if (
+        Number.isNaN(Date.parse(args.publishedAt)) ||
+        Number.isNaN(Date.parse(args.packPublishedAt))
+      ) {
+        return refuse("publishedAt 格式不符，未寫入任何資料。");
+      }
+      const now = new Date();
+      const relValue = {
+        id: 1,
+        appliedReleaseId: String(args.sequence),
+        baseDates: JSON.stringify(args.baseDates),
+        publishedAt: args.publishedAt,
+        lastStatus: "local_applied",
+        lastError: "",
+        updatedAt: now,
+      };
+      const packValue = {
+        id: 1,
+        sequence: args.sequence,
+        vocabVersion: args.packVocabVersion,
+        publishedAt: args.packPublishedAt,
+        appliedAt: now,
+        entryCount: args.packEntryCount,
+        updatedAt: now,
+      };
+      await db.batch([
+        db
+          .insert(schema.listReleaseState)
+          .values(relValue)
+          .onConflictDoUpdate({
+            target: schema.listReleaseState.id,
+            set: relValue,
+          }),
+        db
+          .insert(schema.packSnapshotState)
+          .values(packValue)
+          .onConflictDoUpdate({
+            target: schema.packSnapshotState.id,
+            set: packValue,
+          }),
+      ]);
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        message: `本地 release metadata 已推進至 seq${args.sequence}（產業包 ${args.packEntryCount} 條、vocab v${args.packVocabVersion}）；未傳送任何資料，同步同意／鎖定狀態未變。`,
+        appliedReleaseId: String(args.sequence),
+        packSequence: args.sequence,
+        packEntryCount: args.packEntryCount,
+        packVocabVersion: args.packVocabVersion,
       };
     },
   }),
@@ -5890,7 +6027,7 @@ export const Actions = {
         // Consent gate: prices are public data fetched directly and
         // never returned, so no sync consent is needed to fetch —
         // but an unconsented install has no list yet, hence nothing
-        // to fetch and zero requests. Locked (使用者 local, zero
+        // to fetch and zero requests. Locked (maintainer local, zero
         // return) and consented installs both self-fetch; this
         // action never triggers a sync upload.
         if ((await getListAccess(ctx)) === "denied") {
@@ -6064,6 +6201,7 @@ export const Actions = {
           US: 0,
           TW: 0,
         };
+        const fetchedCount: Record<"US" | "TW", number> = { US: 0, TW: 0 };
         let rateLimited = false;
         let skippedRateLimited = 0;
         const CONCURRENCY = 10;
@@ -6112,6 +6250,7 @@ export const Actions = {
           for (const item of settled) {
             if (item.entry) {
               entries.push(item.entry);
+              fetchedCount[item.target.market] += 1;
               if (
                 item.entry.priceDate > fetchedMaxDate[item.target.market]
               ) {
@@ -6167,10 +6306,15 @@ export const Actions = {
               attemptedAt: now.toISOString(),
               status: rateLimited
                 ? "rate_limited"
-                : failedByMarket[market] > 0
-                  ? "partial"
-                  : fetchedDate && fetchedDate < targetDates[market]
-                    ? "lagging"
+                : // Mostly successful but still behind the target: a
+                  // holiday or data lag. One permanently failing ticker
+                  // must not hide it, or every open refetches the market.
+                  fetchedDate &&
+                    fetchedDate < targetDates[market] &&
+                    fetchedCount[market] > failedByMarket[market]
+                  ? "lagging"
+                  : failedByMarket[market] > 0
+                    ? "partial"
                     : "ok",
               fetchedDate,
             };
@@ -6277,7 +6421,8 @@ export const Actions = {
           }),
         )
         .min(1)
-        .max(20),
+        // The refresh task writes the whole tracking list in one call.
+        .max(200),
     }),
     response: z.object({ ok: z.literal(true), updated: z.number() }),
     async handler(ctx, args): Promise<{ ok: true; updated: number }> {
@@ -7460,7 +7605,18 @@ export const Actions = {
         .from(schema.trackedStocks)
         .where(eq(schema.trackedStocks.id, args.stock.id))
         .limit(1);
-      if (rows[0]) {
+      // Also match by code: the stock may have been added again under a new
+      // id between the removal and this undo.
+      const sameMarket = await db
+        .select()
+        .from(schema.trackedStocks)
+        .where(eq(schema.trackedStocks.market, args.stock.market));
+      if (
+        rows[0] ||
+        sameMarket.some(
+          (r) => r.code.toUpperCase() === args.stock.code.toUpperCase(),
+        )
+      ) {
         return { ok: true, message: `${args.stock.code} ${args.stock.name} 已在追蹤清單中。` };
       }
       const now = new Date();
@@ -7971,17 +8127,28 @@ export const Actions = {
           status: "claimed" as const,
         };
       }
-      await db
+      // Compare-and-set on the state just read: of two patrols claiming at
+      // once, only one may win.
+      const claimed = await db
         .update(schema.trackingScheduleOps)
         .set({ status: "claimed", claimedAt: now, updatedAt: now })
         .where(
           and(
             eq(schema.trackingScheduleOps.id, op.id),
-            inArray(schema.trackingScheduleOps.status, [
-              ...UNFINISHED_OP_STATUSES,
-            ]),
+            eq(schema.trackingScheduleOps.status, op.status),
+            op.claimedAt
+              ? eq(schema.trackingScheduleOps.claimedAt, op.claimedAt)
+              : isNull(schema.trackingScheduleOps.claimedAt),
           ),
-        );
+        )
+        .returning({ id: schema.trackingScheduleOps.id });
+      if (claimed.length === 0) {
+        return {
+          ok: false,
+          message: `${op.code} 這筆排程操作剛被其他巡檢領取或更新，不重複處理。`,
+          status: "claimed" as const,
+        };
+      }
       ctx.invalidateQueries();
       return {
         ok: true,

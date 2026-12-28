@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """追蹤紀錄自動稽核（定案）。
 
-檢查六檔追蹤正典紀錄（goals/*/hidden_files/）：
+檢查追蹤正典紀錄（goals/*/hidden_files/）：
   1. 心跳新鮮度（批次心跳優先：逐檔結果齊全、slot 對統一排程節奏、
      且逐檔 state.md 心跳不落後批次 slot；無批次心跳時 fallback
      舊逐檔 state.md 心跳並 warn，見下「批次心跳格式」）

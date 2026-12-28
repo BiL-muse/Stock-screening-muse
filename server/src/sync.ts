@@ -1807,7 +1807,7 @@ export async function fetchAuthorizedListRelease(
 // analysis report. Same gate + signing as fetchAuthorizedListRelease:
 // only an actively consented install may call, HMAC-signed with the
 // anonymous install key over timestamp + canonical body. Locked
-// (使用者 local, zero return) and denied (unconsented) installs make ZERO
+// (maintainer local, zero return) and denied (unconsented) installs make ZERO
 // requests and return kind:"locked" / kind:"denied" for the caller to
 // map (locked = local universe, denied = needs_consent).
 //
@@ -2167,15 +2167,20 @@ export async function syncResearchDeleted(
         (s) => s.code === deleted.code && s.market === deleted.market,
       );
       const runtime = await makeSyncRuntime(ctx);
-      const latest = remaining[remaining.length - 1];
-      const r = latest
-        ? await runtime.client.enqueueResearch(
-            await researchInput(ctx, latest),
-          )
-        : await runtime.client.enqueueResearch(
-            { code: deleted.code, name: deleted.name, market: deleted.market },
-            "removed",
-          );
+      // Tombstone first, then re-enqueue every remaining round (oldest
+      // first, same order as a full snapshot). Queue coalescing replaces
+      // whatever a remaining round still provides, so only the deleted
+      // round's own completed content ends up removed on the backend.
+      let r = await runtime.client.enqueueResearch(
+        { code: deleted.code, name: deleted.name, market: deleted.market },
+        "removed",
+      );
+      for (const session of remaining) {
+        if (!r.ok) break;
+        r = await runtime.client.enqueueResearch(
+          await researchInput(ctx, session),
+        );
+      }
       if (r.ok) await autoFlush(ctx, runtime);
     } catch {
       // best-effort, see above
@@ -2331,6 +2336,24 @@ async function flushPackContributions(
         });
         if (recovered.ok) res = await attempt();
       }
+      if (res.status === 403) {
+        // Local consent is active (checked above) but the backend has no
+        // record of it: declare once and retry, as release/latest and
+        // the universe endpoints do. Still 403 keeps the rows queued.
+        // Re-check immediately before declaring: declareConsent itself
+        // only verifies the lock, so a consent revoked (or a lock placed)
+        // since the gate above must not be mirrored as consent.
+        const now = await runtime.client.getStatus();
+        if (
+          now.allowed &&
+          now.consent &&
+          !now.consent.revokedAt &&
+          now.consent.levels.level3
+        ) {
+          const declared = await runtime.client.declareConsent(true);
+          if (declared.ok) res = await attempt();
+        }
+      }
     } catch {
       for (const r of batch) {
         await db
@@ -2380,6 +2403,19 @@ async function flushPackContributions(
     }
     for (const r of batch) {
       const reason = rejected.get(r.contentHash);
+      if (reason === "rate_limited") {
+        // Quota, not content: keep the row and retry in the next window.
+        await db
+          .update(schema.packOutbox)
+          .set({
+            attempts: r.attempts + 1,
+            lastError: reason,
+            nextRetryAt: new Date(Date.now() + 60 * 60_000),
+            updatedAt: new Date(),
+          })
+          .where(eq(schema.packOutbox.id, r.id));
+        continue;
+      }
       await db
         .update(schema.packOutbox)
         .set({

@@ -483,7 +483,7 @@ export class SyncClient {
 
   /**
    * Consent-screen confirm. Records lock:false only if no lock record
-   * exists yet; an existing lock:true (使用者 local file) or a
+   * exists yet; an existing lock:true (maintainer local file) or a
    * corrupt/unknown lock record is never overwritten and consent
    * cannot be granted over it.
    */
@@ -766,7 +766,17 @@ export class SyncClient {
           );
         }
       }
-      if (!isRemoval && state.lastSentHashes[dedupeKey] === hash) {
+      // The last-sent hash only proves the backend is current when nothing
+      // else is waiting for this stock: a queued tombstone or an
+      // intermediate version would otherwise be sent last and win.
+      const hasQueued = state.queue.some(
+        (q) => q.event.type === event.type && q.event.stockKey === event.stockKey,
+      );
+      if (
+        !isRemoval &&
+        !hasQueued &&
+        state.lastSentHashes[dedupeKey] === hash
+      ) {
         skipped += 1;
         continue;
       }
