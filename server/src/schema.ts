@@ -630,6 +630,11 @@ export const listReleaseState = sqliteTable("list_release_state", {
   lastCheckedAt: integer("last_checked_at", { mode: "timestamp_ms" }),
   lastStatus: text("last_status").notNull().default(""),
   lastError: text("last_error").notNull().default(""),
+  // Download-burst guard (2026-12-29): JSON {failures,blockedSequence,
+  // nextRetryAt,packFailures,packBlockedSequence,packNextRetryAt,...}.
+  // Persisted so force/manual/scheduled checks cannot re-download the
+  // same failing sequence (or pack-only bundle) in a tight loop.
+  releaseGuardState: text("release_guard_state").notNull().default(""),
   // Open-interface self-fetch price refresh (2026-12-23 架構修正）:
   // per-market last attempt as JSON in price_refresh_state
   // ({US|TW:{target,attemptedAt,status,fetchedDate}}) so a holiday /

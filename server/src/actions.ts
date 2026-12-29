@@ -50,6 +50,73 @@ normalizeUniverseCode,
 upsertUniverseJoin,
 } from "./universe";
 
+// Download-burst guard (2026-12-29): serialize checkListRelease so a
+// queued caller re-reads applied/pack state AFTER the previous caller
+// finishes (previously every concurrent caller read the stale state up
+// front and each re-downloaded the whole bundle), and persist failure
+// backoff in list_release_state.release_guard_state so force/manual/
+// scheduled retries cannot re-download a failing sequence in a loop.
+let releaseCheckQueue: Promise<unknown> = Promise.resolve();
+function withReleaseCheckLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = releaseCheckQueue.then(fn, fn);
+  releaseCheckQueue = run.catch(() => undefined);
+  return run;
+}
+interface ReleaseGuard {
+  failures: number;
+  blockedSequence: number | null;
+  nextRetryAt: string | null;
+  reason: string;
+  packFailures: number;
+  packBlockedSequence: number | null;
+  packNextRetryAt: string | null;
+  packReason: string;
+}
+const emptyReleaseGuard = (): ReleaseGuard => ({
+  failures: 0,
+  blockedSequence: null,
+  nextRetryAt: null,
+  reason: "",
+  packFailures: 0,
+  packBlockedSequence: null,
+  packNextRetryAt: null,
+  packReason: "",
+});
+function parseReleaseGuard(raw: string | null | undefined): ReleaseGuard {
+  try {
+    const g = JSON.parse(raw ?? "") as Partial<ReleaseGuard>;
+    const base = emptyReleaseGuard();
+    return {
+      failures: Number.isInteger(g.failures) ? (g.failures as number) : 0,
+      blockedSequence:
+        typeof g.blockedSequence === "number" ? g.blockedSequence : null,
+      nextRetryAt: typeof g.nextRetryAt === "string" ? g.nextRetryAt : null,
+      reason: typeof g.reason === "string" ? g.reason : "",
+      packFailures: Number.isInteger(g.packFailures)
+        ? (g.packFailures as number)
+        : base.packFailures,
+      packBlockedSequence:
+        typeof g.packBlockedSequence === "number"
+          ? g.packBlockedSequence
+          : null,
+      packNextRetryAt:
+        typeof g.packNextRetryAt === "string" ? g.packNextRetryAt : null,
+      packReason: typeof g.packReason === "string" ? g.packReason : "",
+    };
+  } catch {
+    return emptyReleaseGuard();
+  }
+}
+// List/download failures: 5m,10m,20m,... capped 6h (applies even to
+// force; a newer sequence bypasses via the metadata check in sync.ts).
+const listBackoffMs = (failures: number) =>
+  Math.min(6 * 3600 * 1000, 5 * 60 * 1000 * 2 ** Math.max(0, failures - 1));
+// Pack-only failures: 24h,48h,... capped 7d; a bundle without a pack
+// snapshot blocks the same sequence for 7d (new sequence re-checks).
+const packBackoffMs = (failures: number) =>
+  Math.min(7 * 24 * 3600 * 1000, 24 * 3600 * 1000 * 2 ** Math.max(0, failures - 1));
+const retryAtIso = (ms: number) => new Date(Date.now() + ms).toISOString();
+
 // Custom screening conditions. The first six fields are price-snapshot
 // fields available immediately; the rest are technical indicators computed
 // by the weekly refresh and stored per stock (see indicatorsSchema below).
@@ -4992,7 +5059,7 @@ export const Actions = {
 
   checkListRelease: defineAction({
     description:
-      "Authorized weekly list-release check for consented subscriber installs (2026-12-22 pure-subscription switch, aligned to the deployed backend): signs a POST /v1/release/latest to the sync backend with the anonymous install key, receiving the latest release metadata plus a 15-minute download token (403 consent_required when the backend has no consent record — the client then declares consent via POST /v1/consent and retries once; 404 when no release is published yet). When a newer release sequence is available it downloads the bundle from the backend distribution path (2026-12-23 weekly list moved from GitHub push to backend publishing): a valid release.backend_bundle {sequence,total_size,total_chunks,chunk_size,bundle_sha256,path} is fetched chunk by chunk from GET /v1/release/bundle/{sequence}/chunks/{i} with the x-download-token header, validating sequence match, total_chunks 1-64, total_size within the download cap, per-chunk sizes (last chunk remainder), corresponding parts sha256 when present, and total size + bundle_sha256 before assembly; a missing/invalid backend_bundle (including sequence mismatch) falls back to the legacy parts/download_urls/download_url locations (parts are backend absolute URLs for older clients), per-part and manifest sha256 verified either way; JSON bundle or base64 tar.gz data bundle, validates the whole bundle (screening universe, v19 featured snapshot, deep analyses, central screening conditions) and applies it atomically without touching tracking/research/sync state, stripping any central tracking marks so the local tracking overlay stays authoritative. Locked (local production) and unconsented installs make zero requests. Any failure keeps the previously applied release and records the check outcome so the interface labels the old base date. force=true bypasses the auto-check throttle (manual 檢查最新清單， and the immediate pull inside the consent flow right after agreeing). Industry-pack snapshot (2026-12-23 開啟介面觸發檢查）: opening the interface triggers this check not only when the list base date is stale but also when the pack snapshot is missing, behind the applied release sequence, or expired (>28 days) — consent gate unchanged (only consented installs check; locked/denied make zero requests). If the list is already at the latest sequence but the pack lags, the same bundle is downloaded once for a pack-only backfill (lists not re-applied); a bundle without industry_packs, a malformed snapshot, or any download/merge failure keeps the old pack snapshot untouched (validated before any write, applied in one batch, older sequences never overwrite). Auto-checks stay throttled (6h after an applied release, 30m after a failure with none applied); packSequence/packApplied/packUpToDate report the pack outcome separately from the list outcome. The pack path stays separate from per-stock tracking-report production (weekly bundle distribution vs on-demand report generation).",
+      "Authorized weekly list-release check for consented subscriber installs (2026-12-22 pure-subscription switch, aligned to the deployed backend): signs a POST /v1/release/latest to the sync backend with the anonymous install key, receiving the latest release metadata plus a 15-minute download token (403 consent_required when the backend has no consent record — the client then declares consent via POST /v1/consent and retries once; 404 when no release is published yet). When a newer release sequence is available it downloads the bundle from the backend distribution path (2026-12-23 weekly list moved from GitHub push to backend publishing): a valid release.backend_bundle {sequence,total_size,total_chunks,chunk_size,bundle_sha256,path} is fetched chunk by chunk from GET /v1/release/bundle/{sequence}/chunks/{i} with the x-download-token header, validating sequence match, total_chunks 1-64, total_size within the download cap, per-chunk sizes (last chunk remainder), corresponding parts sha256 when present, and total size + bundle_sha256 before assembly; a missing/invalid backend_bundle (including sequence mismatch) falls back to the legacy parts/download_urls/download_url locations (parts are backend absolute URLs for older clients), per-part and manifest sha256 verified either way; JSON bundle or base64 tar.gz data bundle, validates the whole bundle (screening universe, v19 featured snapshot, deep analyses, central screening conditions) and applies it atomically without touching tracking/research/sync state, stripping any central tracking marks so the local tracking overlay stays authoritative. Locked (local production) and unconsented installs make zero requests. Any failure keeps the previously applied release and records the check outcome so the interface labels the old base date. force=true bypasses the auto-check throttle (manual 檢查最新清單， and the immediate pull inside the consent flow right after agreeing). Industry-pack snapshot (2026-12-23 開啟介面觸發檢查）: opening the interface triggers this check not only when the list base date is stale but also when the pack snapshot is missing, behind the applied release sequence, or expired (>28 days) — consent gate unchanged (only consented installs check; locked/denied make zero requests). If the list is already at the latest sequence but the pack lags, the same bundle is downloaded once for a pack-only backfill (lists not re-applied); a bundle without industry_packs, a malformed snapshot, or any download/merge failure keeps the old pack snapshot untouched (validated before any write, applied in one batch, older sequences never overwrite). Auto-checks stay throttled (6h after an applied release, 30m after a failure with none applied); packSequence/packApplied/packUpToDate report the pack outcome separately from the list outcome. The pack path stays separate from per-stock tracking-report production (weekly bundle distribution vs on-demand report generation). Download-burst guard (2026-12-29): checks are serialized and re-read applied/pack state after any in-flight check; download/apply failures persist an exponential backoff (5m doubling to 6h) that force cannot bypass for the same sequence (a newer sequence still downloads immediately), pack-only failures back off 24h doubling to 7d and a bundle without a pack snapshot blocks same-sequence pack re-download for 7d; verified chunks are cached in-process (24h) so retries do not re-download them.",
     request: z.object({ force: z.boolean().optional() }),
     response: z.object({
       ok: z.boolean(),
@@ -5011,6 +5078,10 @@ export const Actions = {
     }),
     privileged: SYNC_PRIVILEGED,
     async handler(ctx, args) {
+      // Serialized: state below is read only after any in-flight check
+      // has finished applying, so concurrent force/open/scheduled
+      // callers see the fresh applied/pack state and short-circuit.
+      return withReleaseCheckLock(async () => {
       const db = ctx.db<typeof schema>();
       const rows = await db
         .select()
@@ -5062,6 +5133,7 @@ export const Actions = {
         prevPackSequence === null ||
         prevPackExpired ||
         (appliedSequence !== null && prevPackSequence < appliedSequence);
+      const guard = parseReleaseGuard(prev?.releaseGuardState);
       const packLabel =
         prevPackSequence === null
           ? "產業包快照尚未取得，已保留本地產業包"
@@ -5098,6 +5170,7 @@ export const Actions = {
         publishedAt?: string | null;
         lastStatus: string;
         lastError?: string;
+        guard?: ReleaseGuard;
       }) => {
         const now = new Date();
         const value = {
@@ -5114,6 +5187,7 @@ export const Actions = {
           lastCheckedAt: now,
           lastStatus: patch.lastStatus,
           lastError: patch.lastError ?? "",
+          releaseGuardState: JSON.stringify(patch.guard ?? guard),
           updatedAt: now,
         };
         await db
@@ -5150,11 +5224,55 @@ export const Actions = {
           };
         }
       }
+      // Failure backoff applies even to force (manual/scheduled/agent
+      // retries were the burst amplifier). A sequence-scoped block
+      // still allows the metadata check so a NEWER release downloads
+      // immediately; an unscoped block (latest check itself failed)
+      // makes zero requests until the retry time.
+      if (
+        guard.nextRetryAt &&
+        Date.parse(guard.nextRetryAt) > Date.now() &&
+        guard.blockedSequence === null
+      ) {
+        return {
+          ok: false,
+          applied: false,
+          upToDate: Boolean(prev?.appliedReleaseId),
+          message: `清單 release 檢查失敗退避中（原因代碼：${guard.reason || "failed"}），已保留目前清單${baseLabel}與產業包快照，${guard.nextRetryAt} 後自動重試；重複檢查不會重新下載。`,
+          releaseId: prev?.appliedReleaseId ?? null,
+          baseDates: prevBase,
+          lastCheckedAt: prev?.lastCheckedAt?.toISOString() ?? null,
+          ...packFields(prevPackSequence, false, appliedSequence),
+        };
+      }
       const fetched = await fetchAuthorizedListRelease(
         ctx,
         prev?.appliedReleaseId ?? null,
-        { needPackSnapshot: packNeedsCheck },
+        {
+          needPackSnapshot: packNeedsCheck,
+          downloadGuard: {
+            blockedSequence: guard.blockedSequence,
+            retryAt: guard.nextRetryAt,
+            packBlockedSequence: guard.packBlockedSequence,
+            packRetryAt: guard.packNextRetryAt,
+          },
+        },
       );
+      if (fetched.kind === "backoff") {
+        const packScope = fetched.scope === "pack";
+        return {
+          ok: !packScope ? false : true,
+          applied: false,
+          upToDate: packScope,
+          message: packScope
+            ? `清單已是最新 release；產業包補抓失敗退避中，${fetched.retryAt} 後才會重新下載同一版補產業包（新版發布會立即檢查），已保留舊快照。`
+            : `清單 release ${fetched.sequence} 下載失敗退避中，已保留目前清單${baseLabel}，${fetched.retryAt} 後自動重試；重複檢查不會重新下載同一版（新版發布會立即下載）。`,
+          releaseId: prev?.appliedReleaseId ?? null,
+          baseDates: prevBase,
+          lastCheckedAt: prev?.lastCheckedAt?.toISOString() ?? null,
+          ...packFields(prevPackSequence, false, appliedSequence),
+        };
+      }
       if (fetched.kind === "locked") {
         return {
           ok: true,
@@ -5182,9 +5300,17 @@ export const Actions = {
         };
       }
       if (fetched.kind === "error") {
+        const failures = guard.failures + 1;
         const checkedAt = await record({
           lastStatus: "failed",
           lastError: fetched.reason,
+          guard: {
+            ...guard,
+            failures,
+            blockedSequence: fetched.sequence ?? null,
+            nextRetryAt: retryAtIso(listBackoffMs(failures)),
+            reason: fetched.reason,
+          },
         });
         return {
           ok: false,
@@ -5245,6 +5371,7 @@ export const Actions = {
                 appliedReleaseId: releaseId ?? prev?.appliedReleaseId ?? null,
                 baseDates,
                 lastStatus: "up_to_date",
+                guard: emptyReleaseGuard(),
               });
               ctx.invalidateQueries();
               return {
@@ -5263,11 +5390,23 @@ export const Actions = {
                 ),
               };
             }
+            const packFailures = guard.packFailures + 1;
             const checkedAt = await record({
               appliedReleaseId: releaseId ?? prev?.appliedReleaseId ?? null,
               baseDates,
               lastStatus: "pack_failed",
               lastError: "pack_snapshot_invalid",
+              guard: {
+                ...guard,
+                failures: 0,
+                blockedSequence: null,
+                nextRetryAt: null,
+                reason: "",
+                packFailures,
+                packBlockedSequence: releaseSequence,
+                packNextRetryAt: retryAtIso(packBackoffMs(packFailures)),
+                packReason: "pack_snapshot_invalid",
+              },
             });
             return {
               ok: false,
@@ -5280,11 +5419,23 @@ export const Actions = {
               ...packFields(prevPackSequence, false, releaseSequence),
             };
           } catch {
+            const packFailures = guard.packFailures + 1;
             const checkedAt = await record({
               appliedReleaseId: releaseId ?? prev?.appliedReleaseId ?? null,
               baseDates,
               lastStatus: "pack_failed",
               lastError: "pack_snapshot_merge_failed",
+              guard: {
+                ...guard,
+                failures: 0,
+                blockedSequence: null,
+                nextRetryAt: null,
+                reason: "",
+                packFailures,
+                packBlockedSequence: releaseSequence,
+                packNextRetryAt: retryAtIso(packBackoffMs(packFailures)),
+                packReason: "pack_snapshot_merge_failed",
+              },
             });
             return {
               ok: false,
@@ -5302,6 +5453,18 @@ export const Actions = {
           appliedReleaseId: releaseId ?? prev?.appliedReleaseId ?? null,
           baseDates,
           lastStatus: "up_to_date",
+          // Bundle carries no pack snapshot: do not re-download the
+          // same sequence for 7 days just to re-learn that; a newer
+          // sequence re-checks the pack immediately.
+          guard: packNeedsCheck
+            ? {
+                ...emptyReleaseGuard(),
+                packFailures: guard.packFailures + 1,
+                packBlockedSequence: releaseSequence,
+                packNextRetryAt: retryAtIso(7 * 24 * 3600 * 1000),
+                packReason: "pack_missing_in_bundle",
+              }
+            : emptyReleaseGuard(),
         });
         return {
           ok: true,
@@ -5320,9 +5483,20 @@ export const Actions = {
       // Validate the whole bundle before writing anything: a malformed
       // or partial release never replaces the applied one.
       const failBundle = async (reason: string) => {
+        const failures = guard.failures + 1;
         const checkedAt = await record({
           lastStatus: "failed",
           lastError: reason,
+          guard: {
+            ...guard,
+            failures,
+            blockedSequence:
+              releaseId && /^\d+$/.test(releaseId)
+                ? Number(releaseId)
+                : null,
+            nextRetryAt: retryAtIso(listBackoffMs(failures)),
+            reason,
+          },
         });
         return {
           ok: false,
@@ -5485,6 +5659,13 @@ export const Actions = {
             lastCheckedAt: now,
             lastStatus: "applied",
             lastError: "",
+            releaseGuardState: JSON.stringify({
+              ...guard,
+              failures: 0,
+              blockedSequence: null,
+              nextRetryAt: null,
+              reason: "",
+            }),
             updatedAt: now,
           })
           .onConflictDoUpdate({
@@ -5496,6 +5677,13 @@ export const Actions = {
               lastCheckedAt: now,
               lastStatus: "applied",
               lastError: "",
+              releaseGuardState: JSON.stringify({
+                ...guard,
+                failures: 0,
+                blockedSequence: null,
+                nextRetryAt: null,
+                reason: "",
+              }),
               updatedAt: now,
             },
           }),
@@ -5584,6 +5772,44 @@ export const Actions = {
       } else {
         packNote = ` 此 release 未含產業包快照，${packLabel}，新快照發布後開啟介面會自動檢查。`;
       }
+      // Persist the pack outcome into the guard so the next open /
+      // force check does not re-download this whole bundle only to
+      // retry a pack merge that just failed (or re-learn the bundle
+      // has no pack). Success clears the guard entirely.
+      {
+        const packGuard: ReleaseGuard = packAppliedNow
+          ? emptyReleaseGuard()
+          : payload.industry_packs === undefined
+            ? {
+                ...emptyReleaseGuard(),
+                packFailures: guard.packFailures + 1,
+                packBlockedSequence: seqNum,
+                packNextRetryAt: retryAtIso(7 * 24 * 3600 * 1000),
+                packReason: "pack_missing_in_bundle",
+              }
+            : {
+                ...emptyReleaseGuard(),
+                packFailures: guard.packFailures + 1,
+                packBlockedSequence: seqNum,
+                packNextRetryAt: retryAtIso(
+                  packBackoffMs(guard.packFailures + 1),
+                ),
+                packReason: "pack_snapshot_merge_failed",
+              };
+        await db
+          .update(schema.listReleaseState)
+          .set({
+            releaseGuardState: JSON.stringify(packGuard),
+            ...(packAppliedNow
+              ? {}
+              : {
+                  lastStatus: "pack_failed",
+                  lastError: packGuard.packReason,
+                }),
+            updatedAt: new Date(),
+          })
+          .where(eq(schema.listReleaseState.id, 1));
+      }
       // Prices are not distributed with the release: after a bundle
       // apply the interface-open self-fetch (refreshPricesOnOpen)
       // brings price/price_date up to the latest closed session.
@@ -5605,6 +5831,7 @@ export const Actions = {
             : prevPackExpired,
         ),
       };
+      });
     },
   }),
 

@@ -937,8 +937,47 @@ export async function getListAccess(ctx: Ctx): Promise<ListAccess> {
 export type ListReleaseFetch =
   | { kind: "locked" }
   | { kind: "denied"; reason: string }
-  | { kind: "error"; reason: string }
+  | { kind: "error"; reason: string; sequence?: number }
+  | {
+      kind: "backoff";
+      scope: "list" | "pack";
+      sequence: number;
+      retryAt: string;
+    }
   | { kind: "payload"; payload: Record<string, unknown> };
+
+// Verified chunk cache (2026-12-29 download-burst fix): a retry after a
+// later chunk / bundle-apply failure reuses already-verified chunks of
+// the same bundle instead of re-downloading every chunk. In-process
+// only, keyed by sequence+bundle hash (backend) or URL+sha (legacy),
+// 24h TTL, ~64MB cap with oldest-first eviction. Bytes enter the cache
+// only after size + per-chunk sha (when declared) verification.
+const CHUNK_CACHE_TTL_MS = 24 * 3600 * 1000;
+const CHUNK_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+const chunkCache = new Map<string, { bytes: Uint8Array; at: number }>();
+let chunkCacheBytes = 0;
+function chunkCacheGet(key: string): Uint8Array | null {
+  const hit = chunkCache.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.at > CHUNK_CACHE_TTL_MS) {
+    chunkCache.delete(key);
+    chunkCacheBytes -= hit.bytes.length;
+    return null;
+  }
+  return hit.bytes;
+}
+function chunkCachePut(key: string, bytes: Uint8Array): void {
+  const prev = chunkCache.get(key);
+  if (prev) chunkCacheBytes -= prev.bytes.length;
+  chunkCache.set(key, { bytes, at: Date.now() });
+  chunkCacheBytes += bytes.length;
+  while (chunkCacheBytes > CHUNK_CACHE_MAX_BYTES && chunkCache.size > 1) {
+    const oldest = chunkCache.keys().next().value as string;
+    const evicted = chunkCache.get(oldest);
+    chunkCache.delete(oldest);
+    if (evicted) chunkCacheBytes -= evicted.bytes.length;
+  }
+}
 
 /**
  * Authorized weekly list-release check (2026-12-22, aligned to the
@@ -1299,7 +1338,19 @@ async function assembleReleaseBundle(args: {
 export async function fetchAuthorizedListRelease(
   ctx: Ctx,
   appliedReleaseId: string | null,
-  opts?: { needPackSnapshot?: boolean },
+  opts?: {
+    needPackSnapshot?: boolean;
+    // Persisted failure backoff from the caller: when the latest
+    // sequence is the blocked one, return kind:"backoff" after the
+    // metadata check WITHOUT downloading any chunk (a newer sequence
+    // still downloads immediately).
+    downloadGuard?: {
+      blockedSequence: number | null;
+      retryAt: string | null;
+      packBlockedSequence: number | null;
+      packRetryAt: string | null;
+    };
+  },
 ): Promise<ListReleaseFetch> {
   return withSyncLock(async () => {
     let runtime: SyncRuntime;
@@ -1486,6 +1537,34 @@ export async function fetchAuthorizedListRelease(
       appliedSequence !== null &&
       appliedSequence === sequence &&
       opts?.needPackSnapshot === true;
+    const guard = opts?.downloadGuard;
+    const guardActive = (retryAt: string | null | undefined) =>
+      !!retryAt && Date.parse(retryAt) > Date.now();
+    if (
+      packBackfill &&
+      guard?.packBlockedSequence === sequence &&
+      guardActive(guard.packRetryAt)
+    ) {
+      return {
+        kind: "backoff",
+        scope: "pack",
+        sequence,
+        retryAt: guard.packRetryAt as string,
+      } as ListReleaseFetch;
+    }
+    if (
+      !packBackfill &&
+      (appliedSequence === null || appliedSequence < sequence) &&
+      guard?.blockedSequence === sequence &&
+      guardActive(guard.retryAt)
+    ) {
+      return {
+        kind: "backoff",
+        scope: "list",
+        sequence,
+        retryAt: guard.retryAt as string,
+      } as ListReleaseFetch;
+    }
     if (
       appliedSequence !== null &&
       appliedSequence >= sequence &&
@@ -1648,7 +1727,7 @@ export async function fetchAuthorizedListRelease(
     };
     const backendBundle = parseBackendBundle();
     if (!backendBundle && parts.length === 0 && !hasInlineBundle) {
-      return { kind: "error", reason: "no_download_url" } as ListReleaseFetch;
+      return { kind: "error", reason: "no_download_url", sequence } as ListReleaseFetch;
     }
 
     // One ordered download plan for both paths: backend chunks when
@@ -1681,12 +1760,12 @@ export async function fetchAuthorizedListRelease(
         : "";
     const chunks: Uint8Array[] = [];
     let totalBytes = 0;
-    for (const part of plan) {
+    for (const [partIndex, part] of plan.entries()) {
       let url: URL;
       try {
         url = new URL(part.url);
       } catch {
-        return { kind: "error", reason: "invalid_download_url" } as ListReleaseFetch;
+        return { kind: "error", reason: "invalid_download_url", sequence } as ListReleaseFetch;
       }
       if (url.protocol !== "https:") {
         // Only exception: a backend chunk URL we built from the
@@ -1699,11 +1778,19 @@ export async function fetchAuthorizedListRelease(
           endpointOrigin = "";
         }
         if (!part.fromBackend || url.origin !== endpointOrigin) {
-          return { kind: "error", reason: "invalid_download_url" } as ListReleaseFetch;
+          return { kind: "error", reason: "invalid_download_url", sequence } as ListReleaseFetch;
         }
       }
+      const cacheKey = backendBundle
+        ? `seq${sequence}:${backendBundle.bundleSha256}:${partIndex}`
+        : part.sha256
+          ? `${part.url}:${part.sha256.toLowerCase()}`
+          : null;
+      const cached = cacheKey ? chunkCacheGet(cacheKey) : null;
       let bytes: Uint8Array;
-      try {
+      if (cached) {
+        bytes = cached;
+      } else try {
         const headers: Record<string, string> = { accept: "*/*" };
         // 15-minute token bound to this install + sequence; presented
         // as a header (never in the URL, so it stays out of logs).
@@ -1717,28 +1804,30 @@ export async function fetchAuthorizedListRelease(
           return {
             kind: "error",
             reason: `bundle_http_${res.status}`,
+            sequence,
           } as ListReleaseFetch;
         }
         bytes = new Uint8Array(await res.arrayBuffer());
       } catch {
-        return { kind: "error", reason: "bundle_network_error" } as ListReleaseFetch;
+        return { kind: "error", reason: "bundle_network_error", sequence } as ListReleaseFetch;
       }
       totalBytes += bytes.length;
       if (totalBytes > MAX_RELEASE_DOWNLOAD_BYTES) {
-        return { kind: "error", reason: "bundle_too_large" } as ListReleaseFetch;
+        return { kind: "error", reason: "bundle_too_large", sequence } as ListReleaseFetch;
       }
       if (part.sizeBytes !== null && bytes.length !== part.sizeBytes) {
-        return { kind: "error", reason: "part_size_mismatch" } as ListReleaseFetch;
+        return { kind: "error", reason: "part_size_mismatch", sequence } as ListReleaseFetch;
       }
       if (part.sha256) {
         const hash = await sha256BytesHex(bytes);
         if (hash !== part.sha256.toLowerCase()) {
           return {
             kind: "error",
-            reason: "part_checksum_mismatch",
+            reason: "part_checksum_mismatch", sequence,
           } as ListReleaseFetch;
         }
       }
+      if (cacheKey && !cached) chunkCachePut(cacheKey, bytes);
       chunks.push(bytes);
     }
     const raw = new Uint8Array(totalBytes);
@@ -1755,13 +1844,13 @@ export async function fetchAuthorizedListRelease(
     // that just failed integrity.
     if (backendBundle) {
       if (totalBytes !== backendBundle.totalSize) {
-        return { kind: "error", reason: "bundle_size_mismatch" } as ListReleaseFetch;
+        return { kind: "error", reason: "bundle_size_mismatch", sequence } as ListReleaseFetch;
       }
       const hash = await sha256BytesHex(raw);
       if (hash !== backendBundle.bundleSha256) {
         return {
           kind: "error",
-          reason: "bundle_checksum_mismatch",
+          reason: "bundle_checksum_mismatch", sequence,
         } as ListReleaseFetch;
       }
     }
@@ -1779,6 +1868,7 @@ export async function fetchAuthorizedListRelease(
       return {
         kind: "error",
         reason: e instanceof Error ? e.message : "invalid_bundle",
+        sequence,
       } as ListReleaseFetch;
     }
     delete bundle.price_pack;

@@ -225,6 +225,13 @@
       "when": 1798048010761,
       "tag": "0032_add_install_operations",
       "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "6",
+      "when": 1798515150305,
+      "tag": "0033_add_release_guard_state",
+      "breakpoints": true
     }
   ]
 }
