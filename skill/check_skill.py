@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parent
 SOURCE = ROOT / "stock_article_critique_tracking"
 if not (SOURCE / "SKILL.md").is_file():
     SOURCE = ROOT
-SIZE_LIMIT = 63_495  # v16 凍結上限；計入 SKILL.md 與規格檔，不計範例檔
+SIZE_LIMIT = 72_000  # v17.1 A案上限（新增四reference，錨點必讀不增）；計入 SKILL.md 與規格檔，不計範例檔
 # 介面與排程以章節名稱引用，改名會使既有排程失效。
 REQUIRED_HEADINGS = (
     "## 產業主流敘事",
@@ -76,6 +76,17 @@ def check():
     size = sum((SOURCE / p).stat().st_size for p in specs)
     if size > SIZE_LIMIT:
         problems.append(f"規則總量 {size:,}B 超過上限 {SIZE_LIMIT:,}B")
+    # 重複定義掃描：共用約定定義只應在 shared-conventions.md
+    for rel in specs:
+        if rel.endswith(("shared-conventions.md","calibration-review.md")):
+            continue
+        txt = (SOURCE / rel).read_text(encoding="utf-8")
+        if "A 一手：SEC" in txt or "Brier score=(" in txt:
+            problems.append(f"重複定義應指向共用約定/calibration：{rel}")
+    # 必讀量測三情境
+    def sz(*names):
+        return sum((SOURCE / n).stat().st_size for n in names if (SOURCE / n).is_file())
+    print(f"必讀量 錨點={sz('SKILL.md','references/tracking-checks.md'):,}B 點評={sz('SKILL.md','references/shared-conventions.md','references/red-team.md','references/industry-templates.md'):,}B 財報窗={sz('SKILL.md','references/tracking-checks.md','references/earnings-event.md'):,}B")
     return problems, size
 
 

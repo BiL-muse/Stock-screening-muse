@@ -128,3 +128,7 @@
 - 新增專案檢查工具 `skill/check_skill.py`，檢查副本同步、連結、必要章節與總量。
 - 排程影響：路徑、skill 名稱與排程引用的章節名稱都不變；讀 SKILL.md 的既有排程會由路由表導向所需檔案。
 - 殘餘缺口：尚未在正式環境用新架構重跑舊文章與排定查核；套用後第一個錨點須確認執行者確實讀了 tracking-checks.md。
+
+## v17 → v17.1（2026-12-29，最小吸收）
+- 新增 references：shared-conventions、calibration-review、red-team、earnings-event；核心路由更新，來源分級改指向共用約定。
+- 追蹤/產業/維護條文補強；不納入部位決策、頻道研究整套與未回測篩選門檻。
